@@ -643,73 +643,43 @@ static bool cpu_readable(const void* p, size_t n)
 	return at >= end;
 }
 
-// The flip packet prepareFlip*() leaves for the driver to patch at submitAndFlip time: a type-3 NOP
-// whose first body dword is a 0x687507xx marker (0x68750777 prepareFlip, ...78 with a label,
-// ...80 / ...81 with an EOP interrupt). It is 64 dwords (0xC03E1000) in every case seen so far;
-// the length is still read from the header rather than assumed. The unpatched body is
-// uninitialised, so the last dwords of a flip submit can look like stale commands even though the
-// packet is there. The driver requires the packet in the LAST command buffer of the submit
-// ("GnmDriver Error: Cannot find 'prepareFlip packet'" otherwise, and the frame never flips).
-static constexpr uint32_t kFlipMarker = 0x687507u;
-static constexpr uint32_t kFlipMinDwords = 2;
+// The flip packet prepareFlip*() leaves for the driver to patch at submitAndFlip time. The check
+// below is the driver's own (libSceGnmDriver, the function that prints "GnmDriver Error: Cannot
+// find 'prepareFlip packet'"): it looks ONLY at the last DCB of the submit, ONLY at
+// dword (size_in_dwords - 64), and requires header == 0xC03E1000 (64-dword type-3 NOP) and a
+// marker of 0x68750777 (prepareFlip), ...78 (with label), ...80 / ...81 (with EOP interrupt).
+// Anything else is rejected, so the packet must be the final 64 dwords of our spliced DCB.
+//
+// Do not scan for the packet: the driver patches it in place to "C0033700 ... C0391000 68750776"
+// (or C0341000 / C0331000 variants), and prepareFlip only rewrites the first dwords of the body
+// on reuse. A backward scan then hits that stale inner NOP first, which matches a loose
+// "NOP + 0x687507xx" test, and we would copy a 54/59-dword fragment that the driver rejects.
+static constexpr uint32_t kFlipDwords = 64;
+static constexpr uint32_t kFlipHeader = 0xC03E1000u;
 
-// Only the end of each DCB is searched, to bound the cost on large command buffers.
-static constexpr uint32_t kFlipScanDwords = 16 * 1024;
-
-// Length in dwords of the flip NOP at `p` (header + body), or 0 if `p` is not one. `avail` is how
-// many dwords there are from `p` to the end of its buffer.
-static uint32_t flip_packet_dwords(const uint32_t* p, uint32_t avail)
+static bool is_flip_marker(uint32_t m)
 {
-	// Early SDKs (1.00 - 1.50, e.g., The Playroom) emit shorter prepareFlip NOPs (4 to 16 dwords)
-	if (avail < 4)
-		return 0;
-
-	// Type-3 PM4 header, opcode IT_NOP (0x10), no predicate / shader-type bits
-	if ((p[0] & 0xC000FFFFu) != 0xC0001000u)
-		return 0;
-
-	// Match prepareFlip magic (0x68750770..0x6875077F across SDK 1.00 - 9.00),
-	// excluding Gnm debug markers (0x68750701..0x6875070F) that share the 0x687507 prefix.
-	const uint32_t marker = p[1];
-	if ((marker & 0xFFFFFFF0u) != 0x68750770u)
-		return 0;
-
-	const uint32_t len = ((p[0] >> 16) & 0x3FFF) + 2;
-	return (len >= 4 && len <= avail) ? len : 0;
+	return m == 0x68750777u || m == 0x68750778u || m == 0x68750780u || m == 0x68750781u;
 }
 
-// Finds the flip packet: the DCB it is in, its dword offset there and its length. Searched from the
-// end of the submit backwards, so the nearest-to-the-end packet wins.
-static bool find_flip_packet(void* const dcbs[], const uint32_t* sizes, uint32_t count, uint32_t& out_dcb, uint32_t& out_offset, uint32_t& out_dwords)
+// Finds the flip packet where the driver will look for it: the last 64 dwords of the last DCB.
+static bool find_flip_packet(void* const dcbs[], const uint32_t* sizes, uint32_t count,
+	uint32_t& out_dcb, uint32_t& out_offset, uint32_t& out_dwords)
 {
-	// Sony's libSceGnmDriver expects the prepareFlip packet to live in the final DCB of the submit.
-	// Scan backwards from the last DCB to find the last valid prepareFlip packet.
-	for (uint32_t d = count; d-- > 0;)
-	{
-		if (!dcbs[d] || sizes[d] < 16 || (sizes[d] & 3))
-			continue;
+	const uint32_t d = count - 1;
+	if (!dcbs[d] || sizes[d] < kFlipDwords * 4 || (sizes[d] & 3))
+		return false;
 
-		const uint32_t* base = static_cast<const uint32_t*>(dcbs[d]);
-		const uint32_t  total = sizes[d] / 4;
-		const uint32_t  scan = total < kFlipScanDwords ? total : kFlipScanDwords;
-		const uint32_t  first = total - scan;
+	const uint32_t  offset = sizes[d] / 4 - kFlipDwords;
+	const uint32_t* p      = static_cast<const uint32_t*>(dcbs[d]) + offset;
 
-		if (!cpu_readable(base + first, scan * 4))
-			continue;
+	if (!cpu_readable(p, kFlipDwords * 4) || p[0] != kFlipHeader || !is_flip_marker(p[1]))
+		return false;
 
-		for (uint32_t o = total - 3; o-- > first;)
-		{
-			if (const uint32_t len = flip_packet_dwords(base + o, total - o))
-			{
-				out_dcb = d;
-				out_offset = o;
-				out_dwords = len;
-				return true;
-			}
-		}
-	}
-
-	return false;
+	out_dcb    = d;
+	out_offset = offset;
+	out_dwords = kFlipDwords;
+	return true;
 }
 
 void render_context::on_splice_rejected(int result)
@@ -760,41 +730,19 @@ bool render_context::splice_overlay(uint32_t count, void* dcbs[], uint32_t* size
 		return skip("no prepareFlip packet found");
 	}
 
-	// SDK 1.00 - 1.50 games (e.g. The Playroom) use a 59-dword prepareFlip packet (0x68750776)
-	// that libSceGnmDriver rejects if relocated into another DCB; let the caller submit the
-	// overlay DCB separately before the game's untouched flip submit.
-	if (flip_dwords != 64)
-		return false;
-
-	const uint32_t total_k = sizes[k] / 4;
-	const uint32_t after = total_k - offset - flip_dwords;   // dwords following the packet in its own DCB
-	const bool     ccb_k = ccbs && ccb_sizes && ccbs[k] && ccb_sizes[k];
-
-	// Commands after the flip move into our DCB, which has no CCB. If the game's DCB is paired with
-	// a CCB, those commands may wait on the constant engine, and would then wait forever.
-	if (after > 0 && ccb_k)
-		return skip("commands follow the flip packet in a DCB that has a CCB");
-
-	// Layout: the game's DCBs before the packet, the part of its DCB up to the packet, then ours
-	// (overlay + the game's flip packet + whatever followed it there), then any DCBs after.
+	// Layout: the game's DCBs before the last, the last one up to the packet, then ours (overlay +
+	// the game's flip packet as its final 64 dwords, which is where the driver looks for it).
 	const uint32_t n_out = count + (offset > 0 ? 1 : 0);
 	if (n_out > kMaxSubmitDcbs)
 		return skip("too many command buffers in the submit");
 
-	static bool reported = false;
-	if (!reported && (k != count - 1 || after > 0))
-	{
-		reported = true;
-		LOG_INFO("flip packet found in dcb %u of %u with %u dword(s) after it; spliced around it\n", k + 1, count, after);
-	}
-
 	const uint32_t* packet = static_cast<const uint32_t*>(dcbs[k]) + offset;
 
 	auto& cb = current_lw_context->m_dcb;
-	if (!cb.reserveSpaceInDwords(flip_dwords + after))
+	if (!cb.reserveSpaceInDwords(flip_dwords))
 		return skip("overlay command buffer full");
-	memcpy(cb.m_cmdptr, packet, (flip_dwords + after) * 4);
-	cb.m_cmdptr += flip_dwords + after;
+	memcpy(cb.m_cmdptr, packet, flip_dwords * 4);
+	cb.m_cmdptr += flip_dwords;
 
 	void* our_dcb = cb.m_beginptr;
 	uint32_t our_size = static_cast<uint32_t>((uintptr_t)cb.m_cmdptr - (uintptr_t)cb.m_beginptr);

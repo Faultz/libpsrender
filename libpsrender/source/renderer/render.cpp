@@ -70,6 +70,16 @@ namespace psrender
 		return g_backend && g_backend->get_display_size(out_width, out_height);
 	}
 
+	psutil::memory::direct_memory_allocator* renderer::garlic_allocator() const
+	{
+		return g_backend ? g_backend->get_garlic_allocator() : nullptr;
+	}
+
+	psutil::memory::direct_memory_allocator* renderer::onion_allocator() const
+	{
+		return g_backend ? g_backend->get_onion_allocator() : nullptr;
+	}
+
 	texture renderer::create_texture(const std::string& path, bool use_cache)
 	{
 #ifdef __ORBIS__

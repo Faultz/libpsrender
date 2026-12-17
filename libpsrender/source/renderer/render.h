@@ -101,6 +101,17 @@ namespace psrender
 		bool is_running() const;
 		bool display_size(uint32_t& out_width, uint32_t& out_height) const;
 
+		// The renderer's direct-memory pools, for callers recording their own GPU work (custom
+		// shaders, vertex/index/constant buffers, textures, render targets). Null until init()
+		// succeeds and after shutdown(); anything allocated from them must be freed before
+		// shutdown(), which releases the pools.
+		//   garlic: GPU-local (PS4 Garlic / PS5 MTYPE_C). Textures, render targets, shaders and
+		//           other memory the CPU writes once or not at all.
+		//   onion:  CPU-write / GPU-read (PS4 Onion / PS5 MTYPE_C_SHARED). Per-frame dynamic data
+		//           such as vertex/index/constant buffers the CPU fills every frame.
+		psutil::memory::direct_memory_allocator* garlic_allocator() const;
+		psutil::memory::direct_memory_allocator* onion_allocator() const;
+
 		// Create a texture from a file path or URL. On Gnm the renderer also tracks it for
 		// cleanup; on Agc it is constructed directly (no registry yet).
 		texture create_texture(const std::string& path, bool use_cache = false);
