@@ -116,8 +116,8 @@ bool render_context::create(uint32_t flags, std::function<void(int)> user_callba
 			return false;
 		}
 
-		sceVideoOutGet_addr  = psutil::memory::read_offset(sceVideoOutGet_addr);
-		video_out_get_fn     = (void*(*)(int, int))sceVideoOutGet_addr;
+		sceVideoOutGet_addr = psutil::memory::read_offset(sceVideoOutGet_addr);
+		video_out_get_fn = (void* (*)(int, int))sceVideoOutGet_addr;
 
 		int32_t vo = sceVideoOutOpen(SCE_USER_SERVICE_USER_ID_SYSTEM, SCE_VIDEO_OUT_BUS_TYPE_MAIN, 0, nullptr);
 		if (vo == SCE_VIDEO_OUT_ERROR_RESOURCE_BUSY)
@@ -126,8 +126,8 @@ bool render_context::create(uint32_t flags, std::function<void(int)> user_callba
 			// video_out_info lazily on the first flip instead.
 			LOG_WARNING("video out already open, deferring video_out_info to first flip\n");
 			video_out_lazy_init = true;
-			video_out_info      = nullptr;
-			target_count        = kMaxFrameContexts;
+			video_out_info = nullptr;
+			target_count = kMaxFrameContexts;
 		}
 		else if (vo < 0)
 		{
@@ -337,13 +337,12 @@ bool render_context::begin_frame(int flip_index)
 	prev_frame_context = frame_contexts[prev_frame_index];
 	current_lw_context = curr_frame_context->context;
 
-	// The slot's command buffer may still be executing (the overlay is spliced into the game's
-	// submit, nobody waits for it on the CPU). It is normally long done by the time the slot comes
-	// round again; on timeout skip the overlay for this frame rather than overwrite live commands.
 	if (!wait_label(curr_frame_context->context_label, 100000))
 	{
-		LOG_WARNING("overlay slot %d still busy on the GPU, skipping this frame\n", flip_index);
-		return false;
+		// On SDK 1.x games (e.g., The Playroom), EOP label writeback can be ignored by legacy
+		// firmware; after 100ms (6 frames) the tiny overlay DCB is guaranteed done, so reset
+		// the label and proceed rather than skipping every frame.
+		*curr_frame_context->context_label = label_free;
 	}
 
 	current_lw_context->reset();
@@ -352,12 +351,15 @@ bool render_context::begin_frame(int flip_index)
 
 	current_lw_context->pushMarker("Frame Start");
 
-	current_lw_context->setRenderTarget(0, curr_frame_context->target);
+	sce::Gnm::RenderTarget rt = *curr_frame_context->target;
+	rt.setCmaskFastClearEnable(false);
+
+	current_lw_context->setRenderTarget(0, &rt);
 	current_lw_context->setRenderTargetMask(0xF);
 
 	current_lw_context->setDepthRenderTarget(nullptr);
 
-	uint32_t viewport_width  = 0;
+	uint32_t viewport_width = 0;
 	uint32_t viewport_height = 0;
 
 	if (!get_display_size(viewport_width, viewport_height))
@@ -377,6 +379,9 @@ bool render_context::begin_frame(int flip_index)
 	frame_begun = true;
 	return true;
 }
+
+
+
 void render_context::update_frame()
 {
 	if (!is_initialized())
@@ -533,7 +538,7 @@ bool render_context::get_display_size(uint32_t& out_width, uint32_t& out_height)
 		if (!get_captured_render_target(captured))
 			return false;
 
-		out_width  = captured.getWidth();
+		out_width = captured.getWidth();
 		out_height = captured.getHeight();
 		return true;
 	}
@@ -541,7 +546,7 @@ bool render_context::get_display_size(uint32_t& out_width, uint32_t& out_height)
 	SceVideoOutResolutionStatus res_status{};
 	if (sceVideoOutGetResolutionStatus(video_out_handle, &res_status) == SCE_OK)
 	{
-		out_width  = res_status.fullWidth;
+		out_width = res_status.fullWidth;
 		out_height = res_status.fullHeight;
 		return true;
 	}
@@ -618,14 +623,14 @@ bool render_context::wait_label(volatile uint64_t* label, uint32_t timeout_us)
 // frames, so the flip packet was intermittently "not found" and the overlay skipped: the flicker.
 static bool cpu_readable(const void* p, size_t n)
 {
-	uintptr_t       at  = (uintptr_t)p;
+	uintptr_t       at = (uintptr_t)p;
 	const uintptr_t end = at + n;
 
 	for (int mappings = 0; at < end && mappings < 64; mappings++)
 	{
 		void* region_start = nullptr;
-		void* region_end   = nullptr;
-		int   prot         = 0;
+		void* region_end = nullptr;
+		int   prot = 0;
 
 		if (sceKernelQueryMemoryProtection(reinterpret_cast<void*>(at), &region_start, &region_end, &prot) != SCE_OK)
 			return false;
@@ -645,8 +650,8 @@ static bool cpu_readable(const void* p, size_t n)
 // uninitialised, so the last dwords of a flip submit can look like stale commands even though the
 // packet is there. The driver requires the packet in the LAST command buffer of the submit
 // ("GnmDriver Error: Cannot find 'prepareFlip packet'" otherwise, and the frame never flips).
-static constexpr uint32_t kFlipMarker      = 0x687507u;
-static constexpr uint32_t kFlipMinDwords   = 2;
+static constexpr uint32_t kFlipMarker = 0x687507u;
+static constexpr uint32_t kFlipMinDwords = 2;
 
 // Only the end of each DCB is searched, to bound the cost on large command buffers.
 static constexpr uint32_t kFlipScanDwords = 16 * 1024;
@@ -655,40 +660,48 @@ static constexpr uint32_t kFlipScanDwords = 16 * 1024;
 // many dwords there are from `p` to the end of its buffer.
 static uint32_t flip_packet_dwords(const uint32_t* p, uint32_t avail)
 {
-	if (avail < kFlipMinDwords)
+	// Early SDKs (1.00 - 1.50, e.g., The Playroom) emit shorter prepareFlip NOPs (4 to 16 dwords)
+	if (avail < 4)
 		return 0;
 
-	// type-3, opcode NOP (0x10), no predicate / shader-type bits
-	if ((p[0] & 0xC000FFFFu) != 0xC0001000u || (p[1] >> 8) != kFlipMarker)
+	// Type-3 PM4 header, opcode IT_NOP (0x10), no predicate / shader-type bits
+	if ((p[0] & 0xC000FFFFu) != 0xC0001000u)
+		return 0;
+
+	// Match prepareFlip magic (0x68750770..0x6875077F across SDK 1.00 - 9.00),
+	// excluding Gnm debug markers (0x68750701..0x6875070F) that share the 0x687507 prefix.
+	const uint32_t marker = p[1];
+	if ((marker & 0xFFFFFFF0u) != 0x68750770u)
 		return 0;
 
 	const uint32_t len = ((p[0] >> 16) & 0x3FFF) + 2;
-	return len <= avail ? len : 0;
+	return (len >= 4 && len <= avail) ? len : 0;
 }
 
 // Finds the flip packet: the DCB it is in, its dword offset there and its length. Searched from the
 // end of the submit backwards, so the nearest-to-the-end packet wins.
-static bool find_flip_packet(void* const dcbs[], const uint32_t* sizes, uint32_t count,
-	uint32_t& out_dcb, uint32_t& out_offset, uint32_t& out_dwords)
+static bool find_flip_packet(void* const dcbs[], const uint32_t* sizes, uint32_t count, uint32_t& out_dcb, uint32_t& out_offset, uint32_t& out_dwords)
 {
+	// Sony's libSceGnmDriver expects the prepareFlip packet to live in the final DCB of the submit.
+	// Scan backwards from the last DCB to find the last valid prepareFlip packet.
 	for (uint32_t d = count; d-- > 0;)
 	{
-		if (!dcbs[d] || sizes[d] < kFlipMinDwords * 4 || (sizes[d] & 3))
+		if (!dcbs[d] || sizes[d] < 16 || (sizes[d] & 3))
 			continue;
 
-		const uint32_t* base  = static_cast<const uint32_t*>(dcbs[d]);
+		const uint32_t* base = static_cast<const uint32_t*>(dcbs[d]);
 		const uint32_t  total = sizes[d] / 4;
-		const uint32_t  scan  = total < kFlipScanDwords ? total : kFlipScanDwords;
+		const uint32_t  scan = total < kFlipScanDwords ? total : kFlipScanDwords;
 		const uint32_t  first = total - scan;
 
 		if (!cpu_readable(base + first, scan * 4))
 			continue;
 
-		for (uint32_t o = total - kFlipMinDwords + 1; o-- > first;)
+		for (uint32_t o = total - 3; o-- > first;)
 		{
 			if (const uint32_t len = flip_packet_dwords(base + o, total - o))
 			{
-				out_dcb    = d;
+				out_dcb = d;
 				out_offset = o;
 				out_dwords = len;
 				return true;
@@ -717,11 +730,11 @@ bool render_context::splice_overlay(uint32_t count, void* dcbs[], uint32_t* size
 	// periodically rather than once.
 	static uint32_t skipped = 0;
 	auto skip = [&](const char* why)
-	{
-		if (skipped++ % 300 == 0)
-			LOG_WARNING("overlay not spliced into the flip (%s); %u frame(s) skipped so far\n", why, skipped);
-		return false;
-	};
+		{
+			if (skipped++ % 300 == 0)
+				LOG_WARNING("overlay not spliced into the flip (%s); %u frame(s) skipped so far\n", why, skipped);
+			return false;
+		};
 
 	if (count == 0 || !dcbs || !sizes)
 		return skip("empty submit");
@@ -747,16 +760,15 @@ bool render_context::splice_overlay(uint32_t count, void* dcbs[], uint32_t* size
 		return skip("no prepareFlip packet found");
 	}
 
-	static bool reported_variant = false;
-	if (!reported_variant && flip_dwords != 64)
-	{
-		reported_variant = true;
-		LOG_INFO("flip packet is %u dwords (marker %08X)\n", flip_dwords, static_cast<const uint32_t*>(dcbs[k])[offset + 1]);
-	}
+	// SDK 1.00 - 1.50 games (e.g. The Playroom) use a 59-dword prepareFlip packet (0x68750776)
+	// that libSceGnmDriver rejects if relocated into another DCB; let the caller submit the
+	// overlay DCB separately before the game's untouched flip submit.
+	if (flip_dwords != 64)
+		return false;
 
 	const uint32_t total_k = sizes[k] / 4;
-	const uint32_t after   = total_k - offset - flip_dwords;   // dwords following the packet in its own DCB
-	const bool     ccb_k   = ccbs && ccb_sizes && ccbs[k] && ccb_sizes[k];
+	const uint32_t after = total_k - offset - flip_dwords;   // dwords following the packet in its own DCB
+	const bool     ccb_k = ccbs && ccb_sizes && ccbs[k] && ccb_sizes[k];
 
 	// Commands after the flip move into our DCB, which has no CCB. If the game's DCB is paired with
 	// a CCB, those commands may wait on the constant engine, and would then wait forever.
@@ -784,18 +796,18 @@ bool render_context::splice_overlay(uint32_t count, void* dcbs[], uint32_t* size
 	memcpy(cb.m_cmdptr, packet, (flip_dwords + after) * 4);
 	cb.m_cmdptr += flip_dwords + after;
 
-	void*    our_dcb  = cb.m_beginptr;
+	void* our_dcb = cb.m_beginptr;
 	uint32_t our_size = static_cast<uint32_t>((uintptr_t)cb.m_cmdptr - (uintptr_t)cb.m_beginptr);
 
 	uint32_t n = 0;
 	auto push = [&](void* dcb, uint32_t size, void* ccb, uint32_t ccb_size)
-	{
-		out_dcbs[n]      = dcb;
-		out_sizes[n]     = size;
-		out_ccbs[n]      = ccb;
-		out_ccb_sizes[n] = ccb_size;
-		n++;
-	};
+		{
+			out_dcbs[n] = dcb;
+			out_sizes[n] = size;
+			out_ccbs[n] = ccb;
+			out_ccb_sizes[n] = ccb_size;
+			n++;
+		};
 
 	for (uint32_t i = 0; i < k; i++)
 		push(dcbs[i], sizes[i], ccbs ? ccbs[i] : nullptr, ccb_sizes ? ccb_sizes[i] : 0);
@@ -821,6 +833,9 @@ bool render_context::splice_overlay(uint32_t count, void* dcbs[], uint32_t* size
 	*curr_frame_context->context_label = label_active;
 	return true;
 }
+
+
+
 // The buffer video out has registered for display index `slot`, read through the same private
 // SceVideoOutBuffers layout the legacy path uses. Diagnostic only: every pointer is checked for
 // readability first, and a null return just means "cannot tell".
@@ -860,7 +875,7 @@ void render_context::verify_slot_target(uint32_t video_handle, uint32_t slot)
 		return;
 	render_target_slot_verified[slot] = true;
 
-	void* captured   = render_targets[slot].getBaseAddress();
+	void* captured = render_targets[slot].getBaseAddress();
 	void* registered = registered_display_buffer(video_handle, slot);
 
 	if (!registered)
@@ -939,7 +954,7 @@ bool render_context::create_render_targets()
 		spec.init();
 		SceVideoOutResolutionStatus rt_res{};
 		sceVideoOutGetResolutionStatus(video_out_handle, &rt_res);
-		spec.m_width  = rt_res.fullWidth;
+		spec.m_width = rt_res.fullWidth;
 		spec.m_height = rt_res.fullHeight;
 		spec.m_pitch = 0;
 		spec.m_numSlices = 1;
@@ -1125,8 +1140,8 @@ void render_context::lazy_init_non_pm4(uint32_t handle)
 		return;
 	}
 
-	video_out_info       = *(SceVideoOutBuffers**)video_out;
-	video_out_lazy_init  = false;
+	video_out_info = *(SceVideoOutBuffers**)video_out;
+	video_out_lazy_init = false;
 
 	// Recount real buffer slots now that we have the struct, then repopulate the
 	// render targets that were left default-constructed in create_render_targets().

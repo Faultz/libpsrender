@@ -29,7 +29,7 @@ void render_context::observe_submit(void* dcbGpuAddrs[], uint32_t* dcbSizesInByt
 	// Slot 0 at the submit's last draw is the closest thing to "what the game was
 	// drawing into most recently"; fall back to the largest target if this submit never
 	// drew through slot 0.
-	pending_render_target     = result.has_last ? result.last : result.largest;
+	pending_render_target = result.has_last ? result.last : result.largest;
 	has_pending_render_target = true;
 }
 
@@ -77,12 +77,12 @@ void render_context::observe_depth(void* dcbGpuAddrs[], uint32_t* dcbSizesInByte
 		if (!merged && depth_accum.count < pm4::depth_list::kMax)
 			depth_accum.items[depth_accum.count++] = t;
 	}
-	depth_accum.rejected    += found.rejected;
-	depth_accum.draws       += found.draws;
-	depth_accum.db_writes   += found.db_writes;
-	depth_accum.incomplete  += found.incomplete;
+	depth_accum.rejected += found.rejected;
+	depth_accum.draws += found.draws;
+	depth_accum.db_writes += found.db_writes;
+	depth_accum.incomplete += found.incomplete;
 	depth_accum.depth_draws += found.depth_draws;
-	depth_accum.seen_mask   |= found.seen_mask;
+	depth_accum.seen_mask |= found.seen_mask;
 }
 
 void render_context::depth_frame_done()
@@ -142,27 +142,27 @@ void render_context::capture_flip_render_target(void* dcbGpuAddrs[], uint32_t* d
 	pm4::scan_result result;
 	if (pm4::find_render_targets(dcbGpuAddrs, dcbSizesInBytes, count, result))
 	{
-		target      = result.has_last ? result.last : result.largest;
+		target = result.has_last ? result.last : result.largest;
 		have_target = true;
 	}
 	else if (has_pending_render_target)
 	{
-		target      = pending_render_target;
+		target = pending_render_target;
 		have_target = true;
 	}
 
 	if (!have_target)
 		return;
 
-	captured_render_target     = target;
+	captured_render_target = target;
 	has_captured_render_target = true;
 
-
 	auto fmt = target.getDataFormat();
-	target_is_srgb = (fmt.m_asInt == sce::Gnm::kDataFormatR8G8B8A8UnormSrgb.m_asInt ||
+	target_is_srgb = (fmt.getTextureChannelType() == sce::Gnm::kTextureChannelTypeSrgb ||
+		fmt.m_asInt == sce::Gnm::kDataFormatR8G8B8A8UnormSrgb.m_asInt ||
 		fmt.m_asInt == sce::Gnm::kDataFormatB8G8R8A8UnormSrgb.m_asInt);
 
-	render_targets[displayBufferIndex]              = target;
+	render_targets[displayBufferIndex] = target;
 	render_target_slot_captured[displayBufferIndex] = true;
 
 	// Each display buffer index should end up with a distinct base address; if two
@@ -259,9 +259,9 @@ int render_context::sceGnmSubmitAndFlipCommandBuffers_h(uint32_t count, void* dc
 	self->user_callback(displayBufferIndex);
 	psrender::wireframe::in_overlay = false;
 
-	void*    new_dcbs     [kMaxSubmitDcbs] = {};
+	void* new_dcbs[kMaxSubmitDcbs] = {};
 	uint32_t new_dcb_sizes[kMaxSubmitDcbs] = {};
-	void*    new_ccbs     [kMaxSubmitDcbs] = {};
+	void* new_ccbs[kMaxSubmitDcbs] = {};
 	uint32_t new_ccb_sizes[kMaxSubmitDcbs] = {};
 	uint32_t new_count = 0;
 
@@ -272,9 +272,6 @@ int render_context::sceGnmSubmitAndFlipCommandBuffers_h(uint32_t count, void* dc
 		res = self->sceGnmSubmitAndFlipCommandBuffer_d.invoke<int>(new_count, new_dcbs, new_dcb_sizes, ccbGpuAddrs ? new_ccbs : nullptr, ccbSizesInBytes ? new_ccb_sizes : nullptr,
 			videoOutHandle, displayBufferIndex, flipMode, flipArg);
 
-		// Rejected: nothing of ours reached the GPU, so the slot's label would never be freed (and
-		// the overlay stop for good). Release it and submit the game's frame as it was, so the
-		// worst case is one frame without the overlay rather than a frame that never flips.
 		if (res != SCE_OK)
 		{
 			self->on_splice_rejected(res);
@@ -282,7 +279,50 @@ int render_context::sceGnmSubmitAndFlipCommandBuffers_h(uint32_t count, void* dc
 		}
 	}
 	if (!spliced)
-		res = self->sceGnmSubmitAndFlipCommandBuffer_d.invoke<int>(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes, videoOutHandle, displayBufferIndex, flipMode, flipArg);
+	{
+		res = self->sceGnmSubmitAndFlipCommandBuffer_d.invoke<int>(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes, videoOutHandle, displayBufferIndex, SCE_VIDEO_OUT_FLIP_MODE_VSYNC, flipArg);
+
+		if (res == SCE_OK && self->dcb_frame_ready && self->current_lw_context && self->curr_frame_context)
+		{
+			auto& cb = self->current_lw_context->m_dcb;
+			const uint32_t cur_dwords = static_cast<uint32_t>(cb.m_cmdptr - cb.m_beginptr);
+			uint32_t pad_dwords = (8u - (cur_dwords & 7u)) & 7u;
+			if (pad_dwords == 1)
+				pad_dwords += 8;
+
+			if (pad_dwords >= 2 && cb.reserveSpaceInDwords(pad_dwords))
+			{
+				const uint32_t nop_count = pad_dwords - 2;
+				*cb.m_cmdptr++ = 0xC0001000u | (nop_count << 16);
+				for (uint32_t i = 0; i < nop_count + 1; i++)
+					*cb.m_cmdptr++ = 0;
+			}
+
+			void* our_dcb = cb.m_beginptr;
+			uint32_t our_size = static_cast<uint32_t>((uintptr_t)cb.m_cmdptr - (uintptr_t)cb.m_beginptr);
+			if (our_dcb && our_size > 0 && (our_size & 0x1F) == 0)
+			{
+				sce::Gnm::flushGarlic();
+				*self->curr_frame_context->context_label = label_active;
+				int sub_res = SCE_OK;
+				if (self->sceGnmSubmitCommandBuffers_d.is_created())
+					sub_res = self->sceGnmSubmitCommandBuffers_d.invoke<int>(1, &our_dcb, &our_size, nullptr, nullptr);
+				else
+					sub_res = self->current_lw_context->submit();
+
+				if (sub_res != SCE_OK)
+				{
+					static bool logged_sub_err = false;
+					if (!logged_sub_err)
+					{
+						logged_sub_err = true;
+						LOG_ERROR("overlay SubmitCommandBuffers failed: 0x%08X (size=%u)\n", sub_res, our_size);
+					}
+					*self->curr_frame_context->context_label = label_free;
+				}
+			}
+		}
+	}
 	self->dcb_frame_ready = false;
 
 	if (self->dump_dcb)
@@ -334,9 +374,9 @@ int render_context::sceGnmSubmitAndFlipCommandBuffersForWorkload_h(int workloadI
 	self->user_callback(displayBufferIndex);
 	psrender::wireframe::in_overlay = false;
 
-	void*    new_dcbs     [kMaxSubmitDcbs] = {};
+	void* new_dcbs[kMaxSubmitDcbs] = {};
 	uint32_t new_dcb_sizes[kMaxSubmitDcbs] = {};
-	void*    new_ccbs     [kMaxSubmitDcbs] = {};
+	void* new_ccbs[kMaxSubmitDcbs] = {};
 	uint32_t new_ccb_sizes[kMaxSubmitDcbs] = {};
 	uint32_t new_count = 0;
 
@@ -357,11 +397,56 @@ int render_context::sceGnmSubmitAndFlipCommandBuffersForWorkload_h(int workloadI
 		}
 	}
 	if (!spliced)
-		res = self->sceGnmSubmitAndFlipCommandBufferForWorkload_d.invoke<int>(workloadId, count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes, videoOutHandle, displayBufferIndex, flipMode, flipArg);
+	{
+		res = self->sceGnmSubmitAndFlipCommandBufferForWorkload_d.invoke<int>(workloadId, count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes, videoOutHandle, displayBufferIndex, SCE_VIDEO_OUT_FLIP_MODE_VSYNC, flipArg);
+
+		if (res == SCE_OK && self->dcb_frame_ready && self->current_lw_context && self->curr_frame_context)
+		{
+			auto& cb = self->current_lw_context->m_dcb;
+			const uint32_t cur_dwords = static_cast<uint32_t>(cb.m_cmdptr - cb.m_beginptr);
+			uint32_t pad_dwords = (8u - (cur_dwords & 7u)) & 7u;
+			if (pad_dwords == 1)
+				pad_dwords += 8;
+
+			if (pad_dwords >= 2 && cb.reserveSpaceInDwords(pad_dwords))
+			{
+				const uint32_t nop_count = pad_dwords - 2;
+				*cb.m_cmdptr++ = 0xC0001000u | (nop_count << 16);
+				for (uint32_t i = 0; i < nop_count + 1; i++)
+					*cb.m_cmdptr++ = 0;
+			}
+
+			void* our_dcb = cb.m_beginptr;
+			uint32_t our_size = static_cast<uint32_t>((uintptr_t)cb.m_cmdptr - (uintptr_t)cb.m_beginptr);
+			if (our_dcb && our_size > 0 && (our_size & 0x1F) == 0)
+			{
+				sce::Gnm::flushGarlic();
+				*self->curr_frame_context->context_label = label_active;
+				int sub_res = SCE_OK;
+				if (self->sceGnmSubmitCommandBuffersForWorkload_d.is_created())
+					sub_res = self->sceGnmSubmitCommandBuffersForWorkload_d.invoke<int>(workloadId, 1, &our_dcb, &our_size, nullptr, nullptr);
+				else if (self->sceGnmSubmitCommandBuffers_d.is_created())
+					sub_res = self->sceGnmSubmitCommandBuffers_d.invoke<int>(1, &our_dcb, &our_size, nullptr, nullptr);
+				else
+					sub_res = self->current_lw_context->submit();
+
+				if (sub_res != SCE_OK)
+				{
+					static bool logged_sub_err = false;
+					if (!logged_sub_err)
+					{
+						logged_sub_err = true;
+						LOG_ERROR("overlay SubmitCommandBuffersForWorkload failed: 0x%08X (size=%u)\n", sub_res, our_size);
+					}
+					*self->curr_frame_context->context_label = label_free;
+				}
+			}
+		}
+	}
+
 	self->dcb_frame_ready = false;
 
 	if (self->dump_dcb)
 		self->dump();
-
 	return res;
 }

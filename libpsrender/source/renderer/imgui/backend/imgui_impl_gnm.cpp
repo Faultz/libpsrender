@@ -81,16 +81,12 @@ void ImGui_ImplGnm_SetupRenderState(sce::Gnmx::LightweightGfxContext* dcb, ImDra
 	dcb->setBlendControl(0, bc);
 }
 
-void        ImGui_ImplGnm_RenderDrawData(ImDrawData* draw_data, sce::Gnmx::LightweightGfxContext* context)
+void ImGui_ImplGnm_RenderDrawData(ImDrawData* draw_data, sce::Gnmx::LightweightGfxContext* context)
 {
 	ImGui_ImplOrbis_Data* bd = ImGui_ImplOrbis_GetBackendData();
 	IM_ASSERT(bd != NULL && "Did you call ImGui_ImplOrbis_Init()?");
 
 	ImGuiIO& io = ImGui::GetIO();
-
-	//float scaleX = GraphicsContext::videoData->width / 1920;
-	//float scaleY = GraphicsContext::videoData->height / 1080;
-	//ImGui::GetStyle().ScaleAllSizes(std::min(scaleX, scaleY));
 
 	draw_data->ScaleClipRects(io.DisplayFramebufferScale);
 
@@ -148,11 +144,8 @@ void        ImGui_ImplGnm_RenderDrawData(ImDrawData* draw_data, sce::Gnmx::Light
 	_mm_sfence();
 
 	Frame::ImguiSrtData& userData = bd->userData;
-	// Setup orthographic projection matrix into our constant buffer
-	// Our visible imgui space lies from draw_data->DisplayPos (top left) to draw_data->DisplayPos+data_data->DisplaySize (bottom right). 
 
 	userData.m_frameData = (Frame::PerFrameData*)dcb->allocateFromCommandBuffer(sizeof(Frame::PerFrameData), sce::Gnm::kEmbeddedDataAlignment16);
-	// Command buffer memory is reused every frame: clear padding so no field reads stale bytes.
 	memset(userData.m_frameData, 0, sizeof(Frame::PerFrameData));
 	{
 		sce::Gnm::Buffer buf;
@@ -190,12 +183,12 @@ void        ImGui_ImplGnm_RenderDrawData(ImDrawData* draw_data, sce::Gnmx::Light
 			{
 				// Apply scissor/clipping rectangle
 				dcb->setScreenScissor((uint32_t)(pcmd->ClipRect.x - pos.x), (uint32_t)(pcmd->ClipRect.y - pos.y), (uint32_t)(pcmd->ClipRect.z - pos.x), (uint32_t)(pcmd->ClipRect.w - pos.y));
-			
+
 				userData.m_drawData = (Frame::PerDrawData*)dcb->allocateFromCommandBuffer(sizeof(Frame::PerDrawData), sce::Gnm::kEmbeddedDataAlignment16);
 				userData.m_drawData->m_texture = *((sce::Gnm::Texture*)pcmd->TexRef._TexID);
 				userData.m_drawData->m_vtxOffset = vtx_offset;
 
-				// bind SRT
+				// bind SRT to VS only (PS shader does not declare a User SRT table)
 				dcb->setUserSrtBuffer(sce::Gnm::ShaderStage::kShaderStageVs, &userData, sizeof(userData) / sizeof(uint32_t));
 				dcb->setTextures(sce::Gnm::ShaderStage::kShaderStagePs, 0, 1, &userData.m_drawData->m_texture);
 
@@ -220,7 +213,7 @@ bool		ImGui_ImplGnm_CreateFontsTexture(std::function<void(ImGuiIO& io)> loadFont
 	unsigned char* pixels;
 	int width, height;
 
-	if(loadFontsCb)
+	if (loadFontsCb)
 		loadFontsCb(io);
 	else
 	{
@@ -250,7 +243,7 @@ bool		ImGui_ImplGnm_CreateFontsTexture(std::function<void(ImGuiIO& io)> loadFont
 	spec.m_height = height;
 	spec.m_format = sce::Gnm::kDataFormatR8G8B8A8UnormSrgb;
 	int32_t status = m_font_texture.init(&spec);
-	if (status != 0) 
+	if (status != 0)
 		return -1;
 
 	void* buffer = allocator->allocate(m_font_texture.getSizeAlign(), "Texture Allocate");
@@ -307,7 +300,7 @@ bool        ImGui_ImplGnm_CreateDeviceObjects()
 	extern char _binary_imgui_p_sb_start[], _binary_imgui_vv_sb_start[];
 	extern char _binary_imgui_p_sb_size[], _binary_imgui_vv_sb_size[];
 
-	m_shaders = std::make_unique<shader_program>("ImGui PS Shader", 
+	m_shaders = std::make_unique<shader_program>("ImGui PS Shader",
 		_binary_imgui_vv_sb_start, (size_t)_binary_imgui_vv_sb_size,
 		_binary_imgui_p_sb_start, (size_t)_binary_imgui_p_sb_size, &m_garlic);
 	if (m_shaders)
