@@ -1,0 +1,4 @@
+[submodule "libpsutil"]
+	path = libpsutil
+	url = https://github.com/Faultz/libpsutil.git
+	branch = main
