@@ -45,23 +45,43 @@ extern "C"
 
 					//mod_menu::render();
 
+					static bool pressed = false;
+					bool touched = (psutil::pad::current_pad_data.touchData.touchNum == 2);
+
+					static bool open = true; // open by default
+					if (touched && !pressed)
+					{
+						pressed = true;
+						open = !open;
+					}
+					else if (!touched)
+					{
+						pressed = false;
+					}
+
 					// Test window: text, font atlas, widgets and clip rects.
+					if (open)
 					{
 						static int s_clicks = 0;
 						static bool s_check = true;
 						static float s_slider = 0.5f;
+
 						ImGui::GetStyle().FontScaleMain = 2.0f;
 						ImGui::SetNextWindowPos(ImVec2(200.0f, 200.0f), ImGuiCond_FirstUseEver);
 						ImGui::SetNextWindowSize(ImVec2(700.0f, 450.0f), ImGuiCond_FirstUseEver);
+
 						if (ImGui::Begin("libpsrender test"))
 						{
 							ImGui::Text("Hello from AGC");
 							ImGui::Text("Frame %d, %.1f FPS", ImGui::GetFrameCount(), ImGui::GetIO().Framerate);
 							ImGui::Separator();
+
 							ImGui::Checkbox("Checkbox", &s_check);
 							ImGui::SliderFloat("Slider", &s_slider, 0.0f, 1.0f);
+
 							if (ImGui::Button("Button"))
 								s_clicks++;
+
 							ImGui::SameLine();
 							ImGui::Text("clicked %d", s_clicks);
 							ImGui::TextColored(ImVec4(0.2f, 1.0f, 0.2f, 1.0f), "Green text");
@@ -92,6 +112,14 @@ extern "C"
 				});
 
 			psutil::pad::initialize(psutil::pad::state::read_state, false, [](ScePadData* pad, int num) {
+
+#ifdef __PROSPERO__
+				ImGui_ImplProspero_Data* bd = ImGui_ImplProspero_GetBackendData();
+#else
+				ImGui_ImplOrbis_Data* bd = ImGui_ImplOrbis_GetBackendData();
+#endif
+				if (bd)
+					memcpy(&bd->m_sce_pad, &pad[num - 1], sizeof(ScePadData));	// newest sample
 
 				for (int i = 0; i < num; i++)
 				{
