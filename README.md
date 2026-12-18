@@ -16,7 +16,7 @@ utility library for hooking, memory, pads, files, networking, threads and loggin
 | Path | What it is |
 | --- | --- |
 | `libpsrender/` | The renderer: Gnm/Agc backends, hooks, PM4 scanning, ImGui backends and shaders |
-| `libpsutil/` | Utility library (hooking, memory and allocators, pad, files, HTTP, sockets, audio, threads, logger) |
+| `libpsutil/` | Utility library (hooking, memory and allocators, pad, files, HTTP, sockets, audio, threads, logger). Git submodule of [Faultz/libpsutil](https://github.com/Faultz/libpsutil) |
 | `sample/` | A minimal PRX that shows an ImGui window over a game |
 | `dependencies/` | fmtlib, minhook (Orbis port) and StubMaker (stub libraries for system PRXs that have no SDK stubs) |
 | `docs/libpsutil/` | Per-module docs for libpsutil |
@@ -25,6 +25,9 @@ utility library for hooking, memory, pads, files, networking, threads and loggin
 ## Building
 
 You need Visual Studio with the PS4 SDK (ORBIS platform) and/or the PS5 SDK (Prospero platform).
+
+libpsutil is a submodule, so clone with `git clone --recursive https://github.com/Faultz/libpsrender.git`,
+or run `git submodule update --init` in an existing clone.
 
 1. Open `libpsrender.sln`.
 2. Pick `Debug` or `Release`, then `ORBIS` (PS4) or `Prospero` (PS5).
