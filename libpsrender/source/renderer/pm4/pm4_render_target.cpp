@@ -125,6 +125,19 @@ namespace pm4
 			if (height == 0)
 				return false;
 
+			// The slice covers whole tiles, so a tiled target's height comes out padded: a
+			// 1920x1080 display buffer reads as 1920x1152 (1080 rounded up to 128 rows: the
+			// tile height). Used as the target's size, that puts the overlay's viewport,
+			// ImGui's screen and the effect chain 72 rows past the bottom of the picture, and
+			// centres everything 36 rows low. Display buffers are 16:9, so when the height is
+			// no more than one tile row of padding over the 16:9 height (a multiple of 64 that
+			// 16:9 is not), use the 16:9 height. 1080p (1152), 720p (768), 900p (1024) and
+			// 2160p (2176) all come out right; a target that is not 16:9 (a shadow map, 16:10
+			// padded to 1280) is left as derived.
+			const uint32_t wide = width * 9 / 16;
+			if (width % 16 == 0 && wide < height && height - wide < 128 && height % 64 == 0 && wide % 64 != 0)
+				height = wide;
+
 			out.m_regs[sce::Gnm::RenderTarget::kCbWidthHeight] = (width & 0xFFFF) | ((height & 0xFFFF) << 16);
 
 			// Whoever draws into a discovered target draws after the game has finished

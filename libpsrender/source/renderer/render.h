@@ -38,6 +38,12 @@ namespace psrender
 	using draw_observer = void (*)(uint32_t* cmd, uint32_t index_count);
 	inline std::atomic<draw_observer> on_game_draw{ nullptr };
 
+	// The same draw, just after the driver wrote it: `cmd` to `cmd + num_dwords` is exactly what
+	// the game reserved, on packet boundaries at both ends. `result` is the driver's; on failure
+	// nothing was written. Same rules as on_game_draw.
+	using draw_done_observer = void (*)(uint32_t* cmd, uint32_t num_dwords, int result);
+	inline std::atomic<draw_done_observer> on_game_draw_done{ nullptr };
+
 #ifdef __ORBIS__
 	using texture          = ::texture;
 	using platform_context = ::render_context;
@@ -115,6 +121,10 @@ namespace psrender
 		// Create a texture from a file path or URL. On Gnm the renderer also tracks it for
 		// cleanup; on Agc it is constructed directly (no registry yet).
 		texture create_texture(const std::string& path, bool use_cache = false);
+
+		// The platform backend, for platform-specific diagnostics (e.g. the Gnm backend's
+		// compositor counters). Null before init() / after shutdown().
+		platform_context* backend();
 
 	private:
 		renderer() = default;

@@ -49,4 +49,17 @@ T GetExport(int handle, std::string function)
 thread* GetByName(const char* name);
 thread* GetById(uint32_t id);
 
+// libkernel is always module handle 0x2001 (8193), whichever variant the process has:
+// libkernel.sprx in games, libkernel_sys.sprx in system processes (GnmCompositor, ...).
+constexpr int kLibkernelHandle = 0x2001;
+
+// Base of libkernel's text segment, or 0.
+uintptr_t GetLibkernelBase();
+
+// libkernel's list of pthreads (the head pthread_suspend_all_np / pthread_resume_all_np walk,
+// linked through thread::next). Found from pthread_resume_all_np's code rather than a fixed
+// offset, so it works for libkernel and libkernel_sys and across firmware. Null if the code
+// does not have the expected shape; callers then treat the process as having no other threads.
+thread** GetThreadListHead();
+
 #include <Defs/KernelExtDefs.h>

@@ -136,5 +136,10 @@ protected:
 	// Set to `this` by the concrete backend's create(); reset to nullptr by its release().
 	inline static render_context_base* s_active = nullptr;
 
+public:
+	// Test switch (ORBIS): build the renderer's pools from GPU-visible flexible memory even when
+	// direct memory is available, as a process with none left would. Set before init().
+	inline static bool force_flexible_pools = false;
+
 	inline static std::atomic<int> s_hooks_in_flight{ 0 };
 };

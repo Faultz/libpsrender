@@ -516,18 +516,12 @@ DWORD GetCurrentThreadId()
 HANDLE OpenThread(DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwThreadId)
 {
 #if _SCE_TARGET_OS_ORBIS
-	auto libkernel = lpLibkernelBase;
-	if (libkernel == 0)
-	{
-		printf("Failed to get libkernel.sprx address\n");
+	// Same list EnumerateThreads() walks (see GetThreadListHead in orbis.cpp).
+	thread** list = GetThreadListHead();
+	if (!list)
 		return 0;
-	}
 
-	// See the matching note in hook.cpp's EnumerateThreads() — PS4-libkernel-specific
-	// offset. In practice this is unreachable on Prospero anyway since
-	// EnumerateThreads() never populates a tid for this to be called with there, but
-	// it's gated here too so it can't silently walk the wrong offset if that changes.
-	auto currentThread = *reinterpret_cast<thread**>(GetAbsoluteAddress(0x601A8, libkernel));
+	auto currentThread = *list;
 	while (currentThread != nullptr)
 	{
 		if (currentThread->tid == dwThreadId)

@@ -2,6 +2,7 @@
 
 #include <libpsutil.h>
 
+#include <memory>
 #include <string>
 
 #include <gnf.h>
@@ -52,11 +53,21 @@ public:
 
 	static inline psutil::memory::direct_memory_allocator* allocator;
 private:
+	// A 2D texture in linear layout: decoders write straight into its memory, with
+	// no untiled copy on the heap and no tiling pass.
+	bool init_linear(uint32_t width, uint32_t height, sce::Gnm::DataFormat format);
+
+	// Memory from `allocator` that the texture owns, shared by its copies (the
+	// render context keeps one of each texture it creates) and freed with the last.
+	void* allocate_owned(const sce::Gnm::SizeAlign& size_align);
+	void  release_owned();
+
 	bool initialized = false;
 	sce::Gnm::DataFormat format;
 	std::string file_path;
 	bool should_use_cache = false;
 	void* pixels = nullptr;
+	std::shared_ptr<void> memory;
 	sce::Gnm::ResourceHandle resource_handle = 0;
 
 	static inline int texture_count = 0;

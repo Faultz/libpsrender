@@ -90,4 +90,9 @@ namespace psrender
 		return texture(path);
 #endif
 	}
+
+	platform_context* renderer::backend()
+	{
+		return g_backend.get();
+	}
 }

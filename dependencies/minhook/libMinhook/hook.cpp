@@ -28,10 +28,6 @@
 
 #include <scebase_common.h>
 
-#ifdef __ORBIS__
-#pragma comment(lib, "libkernel_cpumode_platform_stub_weak.a")
-#endif
-
 #include "windows_wrapper.h"
 #include "orbis.h"
 
@@ -255,7 +251,10 @@ static VOID EnumerateThreads(PFROZEN_THREADS pThreads) {
 	// It is PS4-kernel-build-specific and has not been re-derived for Prospero's
 	// libkernel (different binary, near-certainly a different offset and struct
 	// layout) — see the #elif _SCE_TARGET_OS_PROSPERO branch below.
-	auto currentThread = *reinterpret_cast<thread**>(GetAbsoluteAddress(0x601A8, lpLibkernelBase));
+	// The fixed offset this used to read (0x601A8) belongs to one libkernel build only; the head
+	// is now found from pthread_resume_all_np, which works for libkernel_sys too.
+	thread** list = GetThreadListHead();
+	auto currentThread = list ? *list : nullptr;
 	if (currentThread == nullptr)
 	{
 		printf("Failed to get current thread\n");
@@ -442,12 +441,12 @@ MH_STATUS MH_Initialize(VOID) {
 
 	if (!lpLibkernelBase)
 	{
-		auto base = GetModuleAddress<UINT64>("libkernel.sprx");
-	
-		// check for libkernel_sys later.
+		// By handle, not by name: system processes (GnmCompositor, ...) have libkernel_sys.sprx,
+		// and loading "libkernel.sprx" there fails.
+		auto base = GetLibkernelBase();
 		if(!base)
 		{
-			printf("Failed to get libkernel.sprx address\n");
+			printf("Failed to get libkernel address (module 0x%x)\n", kLibkernelHandle);
 			return MH_ERROR_MODULE_NOT_FOUND;
 		}
 

@@ -169,8 +169,8 @@ void shader_program::load_compute_shader(void* shaderBinary, size_t shaderBinary
 	compute_shader.m_shader = static_cast<sce::Gnmx::CsShader*>(header);
 	compute_shader.m_shader->patchShaderGpuAddress(binary);
 
-	sce::Gnmx::generateInputResourceOffsetTable(&compute_shader.resource_table, sce::Gnm::kShaderStagePs, compute_shader.m_shader);
-	sce::Gnmx::generateInputOffsetsCache(&compute_shader.offset_cache, sce::Gnm::kShaderStagePs, compute_shader.m_shader);
+	sce::Gnmx::generateInputResourceOffsetTable(&compute_shader.resource_table, sce::Gnm::kShaderStageCs, compute_shader.m_shader);
+	sce::Gnmx::generateInputOffsetsCache(&compute_shader.offset_cache, sce::Gnm::kShaderStageCs, compute_shader.m_shader);
 
 	static int shader_idx = 0;
 	std::string resource_name = psutil::string::format("%s_ComputeShader_ResourceHandle_%d", name.c_str(), shader_idx++);

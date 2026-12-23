@@ -146,6 +146,9 @@ static void after_draw(uint32_t* cmd, uint32_t num_dwords, int result)
 		return;
 
 	t_last_draw_end = result == 0 ? cmd + num_dwords : nullptr;
+
+	if (draw_done_observer observer = on_game_draw_done.load(std::memory_order_acquire))
+		observer(cmd, num_dwords, result);
 }
 
 // ---------------------------------------------------------------------------

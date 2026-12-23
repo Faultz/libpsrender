@@ -1,7 +1,6 @@
 #include "../render_context.h"
 
 // SDK stubs this file calls; linked only when this object is (see libpsutil.h).
-#pragma comment(lib, "libSceGnmDriver_stub_weak.a")
 #pragma comment(lib, "libSceVideoOut_stub_weak.a")
 #include "../pm4/pm4_render_target.h"
 #include "../wireframe.h"
@@ -173,6 +172,75 @@ void render_context::capture_flip_render_target(void* dcbGpuAddrs[], uint32_t* d
 	has_pending_render_target = false;
 }
 
+// An inserted frame (request_inserted_flip): the game's work and our overlay, ending in the
+// game's own flip packet, are submitted flipping OUR display buffer; then a command buffer
+// holding nothing but a flip packet flips the game's buffer. Both flips are vsynced, so the
+// inserted frame is on screen for one vblank and the game's for the next. The first flip
+// carries the game's previous flipArg: a game that reads the flip status to find out which
+// of its buffers is shown still sees the one before.
+template <typename SubmitFlip>
+int render_context::submit_with_insert(SubmitFlip submit, uint32_t count, void* dcbs[], uint32_t* sizes, void* ccbs[], uint32_t* ccb_sizes,
+	uint32_t display_index, int64_t flip_arg, bool& done)
+{
+	done = false;
+
+	if (!flip_dcb_memory)
+	{
+		flip_dcb_memory = static_cast<uint32_t*>(onion_memory_allocator->allocate(kFlipDcbs * kFlipDcbDwords * 4, 256, "inserted flip dcbs"));
+		flip_dcb_labels = static_cast<volatile uint64_t*>(onion_memory_allocator->allocate(kFlipDcbs * sizeof(uint64_t), 8, "inserted flip labels"));
+		if (!flip_dcb_memory || !flip_dcb_labels)
+		{
+			insert_broken = true;
+			inserted_why = "no memory for the flip command buffers";
+			return SCE_OK;
+		}
+		for (uint32_t i = 0; i < kFlipDcbs; i++)
+			flip_dcb_labels[i] = 0;
+	}
+
+	const uint32_t slot = flip_dcb_next;
+	if (flip_dcb_labels[slot] != 0)
+	{
+		inserted_why = "the flip queue is full";
+		return SCE_OK;
+	}
+
+	const int first = submit(count, dcbs, sizes, ccbs, ccb_sizes, insert_index, (uint32_t)SCE_VIDEO_OUT_FLIP_MODE_VSYNC,
+		have_last_flip_arg ? last_flip_arg : flip_arg);
+	if (first != SCE_OK)
+	{
+		inserted_why = "VideoOut refused the inserted frame's flip";
+		return first;
+	}
+	done = true;
+
+	uint32_t* const mem = flip_dcb_memory + slot * kFlipDcbDwords;
+	sce::Gnm::DrawCommandBuffer cb;
+	cb.init(mem, kFlipDcbDwords * 4, nullptr, nullptr);
+	flip_dcb_labels[slot] = 1;
+	cb.prepareFlip((void*)&flip_dcb_labels[slot], 0);
+
+	void*    flip_dcb  = cb.m_beginptr;
+	uint32_t flip_size = static_cast<uint32_t>((uintptr_t)cb.m_cmdptr - (uintptr_t)cb.m_beginptr);
+	flip_dcb_next = (slot + 1) % kFlipDcbs;
+
+	const int second = submit(1, &flip_dcb, &flip_size, nullptr, nullptr, display_index, (uint32_t)SCE_VIDEO_OUT_FLIP_MODE_VSYNC, flip_arg);
+	if (second != SCE_OK)
+	{
+		// The game's frame was drawn but never shown. Stop inserting for good: losing its
+		// frames is worse than having no inserted ones.
+		flip_dcb_labels[slot] = 0;
+		insert_broken = true;
+		inserted_why = "VideoOut refused the game's flip after an inserted frame; frame generation is off";
+		LOG_ERROR("inserted frame: the game's flip of buffer %u failed (0x%08X); no more inserted frames\n", display_index, second);
+		return SCE_OK;
+	}
+
+	inserted_count++;
+	inserted_why = nullptr;
+	return SCE_OK;
+}
+
 // Plain submits carry the game's actual rendering. These hooks observe only: they never
 // drive the overlay and never touch the submit itself.
 //
@@ -186,13 +254,86 @@ int render_context::sceGnmSubmitCommandBuffers_h(uint32_t count, void* dcbGpuAdd
 
 	auto* self = instance();
 
-	if ((self->flags & UsePm4RenderTarget) && (self->flags & StateDestroying) == 0 && !self->all_render_target_slots_captured())
+	// The compositor's target is taken afresh for every flip (see compositor_flip), so its
+	// submits are always scanned; our own overlay submit, made from inside the flip hook, never.
+	const bool want_target = self->compositor ? !self->overlay_submitting : !self->all_render_target_slots_captured();
+	if (self->compositor && !self->overlay_submitting)
+	{
+		self->submits_since_flip.fetch_add(1);
+		self->ccount.submits.fetch_add(1);
+		self->ccount.plain_submits.fetch_add(1);
+	}
+	if ((self->flags & UsePm4RenderTarget) && (self->flags & StateDestroying) == 0 && want_target)
 		self->observe_submit(dcbGpuAddrs, dcbSizesInBytes, count);
 
 	if (self->depth_scan_running() && (self->flags & StateDestroying) == 0)
 		self->observe_depth(dcbGpuAddrs, dcbSizesInBytes, count);
 
 	return self->sceGnmSubmitCommandBuffers_d.invoke<int>(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes);
+}
+
+int render_context::sceGnmSysSubmitCommandBuffersWithPid_h(uint32_t pid, uint32_t count, void* dcbGpuAddrs[], uint32_t* dcbSizesInBytes, void* ccbGpuAddrs[], uint32_t* ccbSizesInBytes)
+{
+	render_context_base::hook_guard guard;
+
+	auto* self = instance();
+	if (self->compositor && !self->overlay_submitting)
+	{
+		self->submits_since_flip.fetch_add(1);
+		self->ccount.submits.fetch_add(1);
+		self->ccount.pid_submits.fetch_add(1);
+	}
+
+	return self->sceGnmSysSubmitCommandBuffersWithPid_d.invoke<int>(pid, count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes);
+}
+
+uint64_t render_context::sceGnmSysSubmitFlipHandleProxy_h(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
+{
+	render_context_base::hook_guard guard;
+
+	auto* self = instance();
+	const uint64_t now = sceKernelGetProcessTime();
+	const uint64_t prev = self->ccount.proxy_last_us.exchange(now);
+	if (prev)
+		self->ccount.proxy_gap_us.store(static_cast<uint32_t>(now - prev));
+	self->ccount.proxy_calls.fetch_add(1);
+
+	// Observation only: what this frame's composite drew into. The pending target is left for
+	// compositor_flip, which consumes it on the next real flip.
+	if (self->compositor && (self->flags & StateDestroying) == 0)
+	{
+		if (self->has_pending_render_target)
+		{
+			void* const base = self->pending_render_target.getBaseAddress();
+			self->ccount.proxy_target_base.store(reinterpret_cast<uint64_t>(base));
+
+			bool known = false;
+			for (uint32_t i = 0; i < kMaxDisplayIndex; i++)
+			{
+				if (self->display_target_known[i] && self->display_targets[i].getBaseAddress() == base)
+				{
+					self->ccount.proxy_target_known.fetch_add(1);
+					self->ccount.proxy_target_index.store(i);
+					known = true;
+					break;
+				}
+			}
+			if (!known)
+				self->ccount.proxy_target_other.fetch_add(1);
+		}
+		else
+		{
+			self->ccount.proxy_no_target.fetch_add(1);
+		}
+	}
+
+	const uint64_t res = self->sceGnmSysSubmitFlipHandleProxy_d.invoke<uint64_t>(a, b, c, d, e, f);
+	self->ccount.proxy_ret.store(res);
+
+	// This frame's composite target (if any) belongs to the compositor's next real flip, not to us.
+	if (self->compositor)
+		self->proxy_flip();
+	return res;
 }
 
 int render_context::sceGnmSubmitCommandBuffersForWorkload_h(uint64_t workload, uint32_t count, void* dcbGpuAddrs[], uint32_t* dcbSizesInBytes, void* ccbGpuAddrs[], uint32_t* ccbSizesInBytes)
@@ -269,8 +410,17 @@ int render_context::sceGnmSubmitAndFlipCommandBuffers_h(uint32_t count, void* dc
 	bool spliced = self->dcb_frame_ready && self->splice_overlay(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes, new_dcbs, new_dcb_sizes, new_ccbs, new_ccb_sizes, new_count);
 	if (spliced)
 	{
-		res = self->sceGnmSubmitAndFlipCommandBuffer_d.invoke<int>(new_count, new_dcbs, new_dcb_sizes, ccbGpuAddrs ? new_ccbs : nullptr, ccbSizesInBytes ? new_ccb_sizes : nullptr,
-			videoOutHandle, displayBufferIndex, flipMode, flipArg);
+		bool inserted = false;
+		if (self->insert_requested && !self->insert_broken)
+		{
+			res = self->submit_with_insert([&](uint32_t n, void** d, uint32_t* s, void** c, uint32_t* cs, uint32_t index, uint32_t mode, int64_t arg)
+				{ return self->sceGnmSubmitAndFlipCommandBuffer_d.invoke<int>(n, d, s, c, cs, videoOutHandle, index, mode, arg); },
+				new_count, new_dcbs, new_dcb_sizes, ccbGpuAddrs ? new_ccbs : nullptr, ccbSizesInBytes ? new_ccb_sizes : nullptr,
+				displayBufferIndex, flipArg, inserted);
+		}
+		if (!inserted)
+			res = self->sceGnmSubmitAndFlipCommandBuffer_d.invoke<int>(new_count, new_dcbs, new_dcb_sizes, ccbGpuAddrs ? new_ccbs : nullptr, ccbSizesInBytes ? new_ccb_sizes : nullptr,
+				videoOutHandle, displayBufferIndex, flipMode, flipArg);
 
 		if (res != SCE_OK)
 		{
@@ -324,6 +474,8 @@ int render_context::sceGnmSubmitAndFlipCommandBuffers_h(uint32_t count, void* dc
 		}
 	}
 	self->dcb_frame_ready = false;
+	self->last_flip_arg = flipArg;
+	self->have_last_flip_arg = true;
 
 	if (self->dump_dcb)
 		self->dump();
@@ -384,8 +536,17 @@ int render_context::sceGnmSubmitAndFlipCommandBuffersForWorkload_h(int workloadI
 	bool spliced = self->dcb_frame_ready && self->splice_overlay(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes, new_dcbs, new_dcb_sizes, new_ccbs, new_ccb_sizes, new_count);
 	if (spliced)
 	{
-		res = self->sceGnmSubmitAndFlipCommandBufferForWorkload_d.invoke<int>(workloadId, new_count, new_dcbs, new_dcb_sizes, ccbGpuAddrs ? new_ccbs : nullptr, ccbSizesInBytes ? new_ccb_sizes : nullptr,
-			videoOutHandle, displayBufferIndex, flipMode, flipArg);
+		bool inserted = false;
+		if (self->insert_requested && !self->insert_broken)
+		{
+			res = self->submit_with_insert([&](uint32_t n, void** d, uint32_t* s, void** c, uint32_t* cs, uint32_t index, uint32_t mode, int64_t arg)
+				{ return self->sceGnmSubmitAndFlipCommandBufferForWorkload_d.invoke<int>(workloadId, n, d, s, c, cs, videoOutHandle, index, mode, arg); },
+				new_count, new_dcbs, new_dcb_sizes, ccbGpuAddrs ? new_ccbs : nullptr, ccbSizesInBytes ? new_ccb_sizes : nullptr,
+				displayBufferIndex, flipArg, inserted);
+		}
+		if (!inserted)
+			res = self->sceGnmSubmitAndFlipCommandBufferForWorkload_d.invoke<int>(workloadId, new_count, new_dcbs, new_dcb_sizes, ccbGpuAddrs ? new_ccbs : nullptr, ccbSizesInBytes ? new_ccb_sizes : nullptr,
+				videoOutHandle, displayBufferIndex, flipMode, flipArg);
 
 		// Rejected: nothing of ours reached the GPU, so the slot's label would never be freed (and
 		// the overlay stop for good). Release it and submit the game's frame as it was, so the
@@ -445,6 +606,8 @@ int render_context::sceGnmSubmitAndFlipCommandBuffersForWorkload_h(int workloadI
 	}
 
 	self->dcb_frame_ready = false;
+	self->last_flip_arg = flipArg;
+	self->have_last_flip_arg = true;
 
 	if (self->dump_dcb)
 		self->dump();

@@ -9,44 +9,55 @@
 
 #include <regex>
 #include <libsysmodule.h>
+#include <new>
+
+// Textures live in the render context's garlic pool. Images are decoded straight into
+// that memory in linear layout: no full-size untiled copy on the heap (4 MB for a
+// 1024x1024 image), which a game that leaves little C heap cannot spare, and no tiling
+// pass. The heap only ever holds the compressed file and the decoder's own state.
+
+namespace
+{
+	// The name the GPU debugger shows. Only built when one is attached.
+	void register_with_pa(texture& t, const char* what, const std::string& detail, int index)
+	{
+		if (!sce::Gnm::isUserPaEnabled())
+			return;
+		t.register_resource(fmt::format("texture_{}_{}_{}", what, detail, index));
+	}
+
+	bool is_link(const std::string& path)
+	{
+		return path.compare(0, 7, "http://") == 0 || path.compare(0, 8, "https://") == 0;
+	}
+}
 
 texture::texture(const std::string& file, bool should_use_cache)
 {
-	std::string texture_name = fmt::format("texture_{}_{}", file, texture_count);
-
-	if(!create(file, should_use_cache))
-	{
+	if (!create(file, should_use_cache))
 		LOG_ERROR("Failed to create texture from file: %s\n", file.data());
-	}
 
-	register_resource(texture_name);
-
+	if (initialized)
+		register_with_pa(*this, "file", file, texture_count);
 	texture_count++;
 }
 
 texture::texture(const void* data, int width, int height, sce::Gnm::DataFormat format)
 {
-	std::string texture_name = fmt::format("texture_{}_{}_{}", width, height, texture_count);
-
 	if (!create_from_data(data, width, height, format))
-	{
-		LOG_ERROR("Failed to create texture from data(%lX) with %dx%d: %s\n", data, width, height, texture_name.data());
-	}
+		LOG_ERROR("Failed to create texture from data(%p) with %dx%d\n", data, width, height);
 
-	register_resource(texture_name);
-
+	if (initialized)
+		register_with_pa(*this, "data", fmt::format("{}x{}", width, height), texture_count);
 	texture_count++;
 }
 
 texture::~texture()
 {
-	if (sce::Gnm::isUserPaEnabled())
-	{
-		if (resource_handle)
-		{
-			sce::Gnm::unregisterResource(resource_handle);
-		}
-	}
+	// Copies share the registration and the memory; the last one lets both go.
+	const bool last = !memory || memory.use_count() == 1;
+	if (last && resource_handle && sce::Gnm::isUserPaEnabled())
+		sce::Gnm::unregisterResource(resource_handle);
 }
 
 void texture::register_resource(std::string name)
@@ -59,277 +70,188 @@ void texture::register_resource(std::string name)
 	sce::Gnm::registerResource(&resource_handle, texture::allocator->owner_handle, getBaseAddress(), getSizeAlign().m_size, name.data(), sce::Gnm::kResourceTypeTextureBaseAddress, 0);
 }
 
+void* texture::allocate_owned(const sce::Gnm::SizeAlign& size_align)
+{
+	release_owned();
+
+	psutil::memory::direct_memory_allocator* a = allocator;
+	void* p = a ? a->allocate(size_align.m_size, size_align.m_align) : nullptr;
+	if (!p)
+		return nullptr;
+
+	// The deleter remembers the allocator it came from, and frees only while that is
+	// still the live one: textures can outlive the render context (a plugin releasing
+	// its images after the renderer shut down), and then the pool took them with it.
+	memory = std::shared_ptr<void>(p, [a](void* q)
+	{
+		if (texture::allocator == a)
+			a->free(q);
+	});
+	return p;
+}
+
+void texture::release_owned()
+{
+	memory.reset();
+	pixels = nullptr;
+	setBaseAddress(nullptr);
+	initialized = false;
+}
+
+bool texture::init_linear(uint32_t width, uint32_t height, sce::Gnm::DataFormat fmt)
+{
+	sce::Gnm::TextureSpec spec;
+	spec.init();
+	spec.m_textureType  = sce::Gnm::kTextureType2d;
+	spec.m_width        = width;
+	spec.m_height       = height;
+	spec.m_depth        = 1;
+	spec.m_pitch        = 0;
+	spec.m_numMipLevels = 1;
+	spec.m_numSlices    = 1;
+	spec.m_format       = fmt;
+	spec.m_tileModeHint = sce::Gnm::kTileModeDisplay_LinearAligned;
+	spec.m_minGpuMode   = sce::Gnm::getGpuMode();
+	spec.m_numFragments = sce::Gnm::kNumFragments1;
+
+	format = fmt;
+	return init(&spec) == SCE_GNM_OK;
+}
+
 bool texture::decode_png(const std::string& file)
 {
-	// Decode png file
-	ScePngDecParseParam		parseParam;
-	ScePngDecImageInfo		imageInfo;
-	ScePngDecCreateParam	createParam;
-	ScePngDecHandle			handle;
-	ScePngDecDecodeParam	decodeParam;
-	int32_t ret;
+	std::vector<uint8_t> png;
+	if (!psutil::filesystem::read_file(file, png) || png.empty())
+		return false;
 
-	size_t fileSize = psutil::filesystem::get_size(file);
+	ScePngDecParseParam parse{};
+	parse.pngMemAddr = png.data();
+	parse.pngMemSize = png.size();
 
-	std::unique_ptr<uint8_t[]> pngBuffer = std::make_unique<uint8_t[]>(fileSize);
-	psutil::filesystem::read_file(file, pngBuffer.get(), fileSize);
+	ScePngDecImageInfo info{};
+	if (scePngDecParseHeader(&parse, &info) < 0)
+		return false;
 
-	// get image info.
-	parseParam.pngMemAddr = pngBuffer.get();
-	parseParam.pngMemSize = fileSize;
-	parseParam.reserved0 = 0;
-	ret = scePngDecParseHeader(&parseParam, &imageInfo);
-	if (ret < 0) {
-		if ((ret == SCE_PNG_DEC_ERROR_INVALID_ADDR)
-			|| (ret == SCE_PNG_DEC_ERROR_INVALID_SIZE)
-			|| (ret == SCE_PNG_DEC_ERROR_INVALID_PARAM)
-			) {
-			return -1;
-		}
+	if (!init_linear(info.imageWidth, info.imageHeight, sce::Gnm::kDataFormatR8G8B8A8UnormSrgb))
+		return false;
+
+	const sce::Gnm::SizeAlign sa = getSizeAlign();
+	void* image = allocate_owned(sa);
+	if (!image)
+		return false;
+
+	ScePngDecCreateParam create{};
+	create.thisSize      = sizeof(create);
+	create.attribute     = info.bitDepth >> 4;
+	create.maxImageWidth = info.imageWidth;
+
+	const int32_t decoder_size = scePngDecQueryMemorySize(&create);
+	std::unique_ptr<uint8_t[]> decoder(decoder_size > 0 ? new (std::nothrow) uint8_t[decoder_size] : nullptr);
+	ScePngDecHandle handle;
+	if (!decoder || scePngDecCreate(&create, decoder.get(), decoder_size, &handle) < 0)
+	{
+		release_owned();
 		return false;
 	}
 
-	// setup texture
-	sce::Gnm::TextureSpec textureSpec;
-	textureSpec.init();
-	textureSpec.m_textureType = sce::Gnm::kTextureType2d;
-	textureSpec.m_width = imageInfo.imageWidth;
-	textureSpec.m_height = imageInfo.imageHeight;
-	textureSpec.m_format = sce::Gnm::kDataFormatR8G8B8A8UnormSrgb;
-	textureSpec.m_minGpuMode = sce::Gnm::getGpuMode();
-	ret = init(&textureSpec);
+	// Straight into the texture, one row per pitch.
+	ScePngDecDecodeParam decode{};
+	decode.pngMemAddr   = png.data();
+	decode.pngMemSize   = png.size();
+	decode.imageMemAddr = image;
+	decode.imageMemSize = sa.m_size;
+	decode.imagePitch   = getPitch() * 4;
+	decode.pixelFormat  = SCE_PNG_DEC_PIXEL_FORMAT_R8G8B8A8;
+	decode.alphaValue   = 255;
 
-	format = sce::Gnm::kDataFormatR8G8B8A8UnormSrgb;
-
-	// allocate memory for output image
-	const sce::Gnm::SizeAlign textureSizeAlign = getSizeAlign();
-	setBaseAddress(allocator->allocate(textureSizeAlign.m_size, textureSizeAlign.m_align));
-	if (!getBaseAddress()) {
+	const int32_t ret = scePngDecDecode(handle, &decode, nullptr);
+	scePngDecDelete(handle);
+	if (ret < 0)
+	{
+		release_owned();
 		return false;
 	}
 
-	// query memory size for PNG decoder
-	createParam.thisSize = sizeof(createParam);
-	createParam.attribute = imageInfo.bitDepth >> 4;
-	createParam.maxImageWidth = imageInfo.imageWidth;
-	ret = scePngDecQueryMemorySize(&createParam);
-	if (ret < 0) {
-		return false;
-	}
-
-	// allocate memory for PNG decoder
-	int32_t decSize = ret;
-	std::unique_ptr<uint8_t[]> decoderMemory = std::make_unique<uint8_t[]>(decSize);
-	if (decoderMemory.get() == nullptr) {
-		return false;
-	}
-
-	// create PNG decoder
-	ret = scePngDecCreate(&createParam, decoderMemory.get(), decSize, &handle);
-	if (ret < 0) {
-		return false;
-	}
-
-	// allocate for untiled surface
-	std::unique_ptr<uint8_t[]> untiledSurface = std::make_unique<uint8_t[]>(textureSizeAlign.m_size);
-	if (untiledSurface.get() == nullptr) {
-		return false;
-	}
-
-	// decode PNG image
-	decodeParam.pngMemAddr = pngBuffer.get();
-	decodeParam.pngMemSize = fileSize;
-	decodeParam.imageMemAddr = untiledSurface.get();
-	decodeParam.imageMemSize = textureSizeAlign.m_size;
-	decodeParam.imagePitch = getWidth() * 4;
-	decodeParam.pixelFormat = SCE_PNG_DEC_PIXEL_FORMAT_R8G8B8A8;
-	decodeParam.alphaValue = 255;
-	ret = scePngDecDecode(handle, &decodeParam, nullptr);
-	if (ret < 0) {
-		scePngDecDelete(handle);
-		return false;
-	}
-
-	// delete PNG decoder
-	ret = scePngDecDelete(handle);
-	if (ret < 0) {
-		if (ret == SCE_PNG_DEC_ERROR_INVALID_HANDLE) {
-			return false;
-		}
-		return false;
-	}
-
-	sce::GpuAddress::TilingParameters tp;
-	ret = tp.initFromTexture(this, 0, 0);
-	if (ret != SCE_OK)
-		return false;
-
-	// tileSurface
-	ret = sce::GpuAddress::tileSurface(getBaseAddress(), untiledSurface.get(), &tp);
-	if (ret != SCE_OK) {
-		return false;
-	}
-
+	setBaseAddress(image);
 	initialized = true;
-	pixels = getBaseAddress();
-
+	pixels = image;
 	return true;
 }
 
 bool texture::decode_jpeg(const std::string& file)
 {
-	SceJpegDecParseParam	parseParam;
-	SceJpegDecImageInfo		imageInfo;
-	SceJpegDecCreateParam	createParam;
-	SceJpegDecHandle		handle;
-	SceJpegDecDecodeParam	decodeParam;
-	int32_t ret;
-
-	size_t fileSize = psutil::filesystem::get_size(file);
-
-	std::unique_ptr<uint8_t[]> jpegBuffer = std::make_unique<uint8_t[]>(fileSize);
-	psutil::filesystem::read_file(file, jpegBuffer.get(), fileSize);
-
-	// get image info.
-	parseParam.jpegMemAddr = jpegBuffer.get();
-	parseParam.jpegMemSize = fileSize;
-	parseParam.decodeMode = SCE_JPEG_DEC_DECODE_MODE_NORMAL;
-	parseParam.downScale = 1;
-	ret = sceJpegDecParseHeader(&parseParam, &imageInfo);
-	if (ret < 0) {
-		if ((ret == SCE_JPEG_DEC_ERROR_INVALID_ADDR)
-			|| (ret == SCE_JPEG_DEC_ERROR_INVALID_SIZE)
-			|| (ret == SCE_JPEG_DEC_ERROR_INVALID_PARAM)
-			) {
-			return false;
-		}
+	std::vector<uint8_t> jpeg;
+	if (!psutil::filesystem::read_file(file, jpeg) || jpeg.empty())
 		return false;
-	}
 
-	if (imageInfo.colorSpace == SCE_JPEG_DEC_COLOR_SPACE_UNKNOWN)
+	SceJpegDecParseParam parse{};
+	parse.jpegMemAddr = jpeg.data();
+	parse.jpegMemSize = jpeg.size();
+	parse.decodeMode  = SCE_JPEG_DEC_DECODE_MODE_NORMAL;
+	parse.downScale   = 1;
+
+	SceJpegDecImageInfo info{};
+	if (sceJpegDecParseHeader(&parse, &info) < 0 || info.colorSpace == SCE_JPEG_DEC_COLOR_SPACE_UNKNOWN)
+		return false;
+
+	if (!init_linear(info.outputImageWidth, info.outputImageHeight, sce::Gnm::kDataFormatR8G8B8A8UnormSrgb))
+		return false;
+
+	const sce::Gnm::SizeAlign sa = getSizeAlign();
+	void* image = allocate_owned(sa);
+	if (!image)
+		return false;
+
+	// Only progressive JPEGs need it.
+	std::unique_ptr<uint8_t[]> coefficients;
+	if (info.coefficientMemSize > 0)
 	{
-		return false;
+		coefficients.reset(new (std::nothrow) uint8_t[info.coefficientMemSize]);
+		if (!coefficients)
+		{
+			release_owned();
+			return false;
+		}
 	}
 
-	// setup texture
-	sce::Gnm::TextureSpec textureSpec;
-	textureSpec.init();
-	textureSpec.m_textureType = sce::Gnm::kTextureType2d;
-	textureSpec.m_width = imageInfo.outputImageWidth;
-	textureSpec.m_height = imageInfo.outputImageHeight;
-	textureSpec.m_format = sce::Gnm::kDataFormatR8G8B8A8UnormSrgb;
-	textureSpec.m_minGpuMode = sce::Gnm::getGpuMode();
-	ret = init(&textureSpec);
+	SceJpegDecCreateParam create{};
+	create.thisSize      = sizeof(create);
+	create.attribute     = info.suitableCscAttribute;
+	create.maxImageWidth = info.outputImageWidth;
 
-	format = sce::Gnm::kDataFormatR8G8B8A8UnormSrgb;
-
-	// allocate memory for output image
-	const sce::Gnm::SizeAlign textureSizeAlign = getSizeAlign();
-	setBaseAddress(allocator->allocate(textureSizeAlign.m_size, textureSizeAlign.m_align));
-	if (nullptr == getBaseAddress())
+	const int32_t decoder_size = sceJpegDecQueryMemorySize(&create);
+	std::unique_ptr<uint8_t[]> decoder(decoder_size > 0 ? new (std::nothrow) uint8_t[decoder_size] : nullptr);
+	SceJpegDecHandle handle;
+	if (!decoder || sceJpegDecCreate(&create, decoder.get(), decoder_size, &handle) < 0)
 	{
+		release_owned();
 		return false;
 	}
 
-	// allocate coefficient memory to be used for decoding progressive JPEG, if needed
-	std::unique_ptr<uint8_t[]> coefficientMemory;
-	if (imageInfo.coefficientMemSize > 0) {
-		coefficientMemory = std::make_unique<uint8_t[]>(imageInfo.coefficientMemSize);
-		if (coefficientMemory.get() == nullptr) {
-			return false;
-		}
-	}
+	SceJpegDecDecodeParam decode{};
+	decode.jpegMemAddr        = jpeg.data();
+	decode.jpegMemSize        = jpeg.size();
+	decode.imageMemAddr       = image;
+	decode.imageMemSize       = sa.m_size;
+	decode.decodeMode         = parse.decodeMode;
+	decode.downScale          = parse.downScale;
+	decode.pixelFormat        = SCE_JPEG_DEC_PIXEL_FORMAT_R8G8B8A8;
+	decode.imagePitch         = getPitch() * 4;
+	decode.alphaValue         = 255;
+	decode.coefficientMemAddr = coefficients.get();
+	decode.coefficientMemSize = info.coefficientMemSize;
 
-	// query memory size for JPEG decoder
-	createParam.thisSize = sizeof(createParam);
-	createParam.attribute = imageInfo.suitableCscAttribute;
-	createParam.maxImageWidth = imageInfo.outputImageWidth;
-	ret = sceJpegDecQueryMemorySize(&createParam);
-	if (ret < 0) {
-		if ((ret == SCE_JPEG_DEC_ERROR_INVALID_ADDR)
-			|| (ret == SCE_JPEG_DEC_ERROR_INVALID_SIZE)
-			|| (ret == SCE_JPEG_DEC_ERROR_INVALID_PARAM)
-			) {
-			return false;
-		}
+	const int32_t ret = sceJpegDecDecode(handle, &decode, nullptr);
+	sceJpegDecDelete(handle);
+	if (ret < 0)
+	{
+		release_owned();
 		return false;
 	}
 
-	// allocate memory for JPEG decoder
-	size_t decoderSize = ret;
-	std::unique_ptr<uint8_t[]> decoderMemory = std::make_unique<uint8_t[]>(decoderSize);
-	if (decoderMemory.get() == nullptr) {
-		return false;
-	}
-
-	// create JPEG decoder
-	ret = sceJpegDecCreate(&createParam, decoderMemory.get(), decoderSize, &handle);
-	if (ret < 0) {
-		if ((ret == SCE_JPEG_DEC_ERROR_INVALID_ADDR)
-			|| (ret == SCE_JPEG_DEC_ERROR_INVALID_SIZE)
-			|| (ret == SCE_JPEG_DEC_ERROR_INVALID_PARAM)
-			) {
-			return false;
-		}
-		return false;
-	}
-
-	// allocate for untiled surface
-	std::unique_ptr<uint8_t[]> untiledSurface = std::make_unique<uint8_t[]>(textureSizeAlign.m_size);
-	if (untiledSurface.get() == nullptr) {
-		return false;
-	}
-
-	// decode JPEG image
-	decodeParam.jpegMemAddr = jpegBuffer.get();
-	decodeParam.jpegMemSize = fileSize;
-	decodeParam.imageMemAddr = untiledSurface.get();
-	decodeParam.imageMemSize = textureSizeAlign.m_size;
-	decodeParam.decodeMode = parseParam.decodeMode;
-	decodeParam.downScale = parseParam.downScale;
-	decodeParam.pixelFormat = SCE_JPEG_DEC_PIXEL_FORMAT_R8G8B8A8;
-	decodeParam.imagePitch = getWidth() * 4;
-	decodeParam.alphaValue = 255;
-	decodeParam.coefficientMemAddr = (imageInfo.coefficientMemSize > 0) ? coefficientMemory.get() : nullptr;
-	decodeParam.coefficientMemSize = imageInfo.coefficientMemSize;
-	ret = sceJpegDecDecode(handle, &decodeParam, nullptr);
-	if (ret < 0) {
-		sceJpegDecDelete(handle);
-		if ((ret == SCE_JPEG_DEC_ERROR_INVALID_ADDR)
-			|| (ret == SCE_JPEG_DEC_ERROR_INVALID_SIZE)
-			|| (ret == SCE_JPEG_DEC_ERROR_INVALID_PARAM)
-			|| (ret == SCE_JPEG_DEC_ERROR_INVALID_HANDLE)
-			|| (ret == SCE_JPEG_DEC_ERROR_INVALID_COEF_MEMORY)
-			) {
-			return false;
-		}
-		return false;
-	}
-
-	// delete JPEG decoder
-	ret = sceJpegDecDelete(handle);
-	if (ret < 0) {
-		if (ret == SCE_JPEG_DEC_ERROR_INVALID_HANDLE) {
-			return false;
-		}
-		return false;
-	}
-
-	sce::GpuAddress::TilingParameters tp;
-	ret = tp.initFromTexture(this, 0, 0);
-	if (ret != SCE_OK)
-		return false;
-
-	// tileSurface
-	ret = sce::GpuAddress::tileSurface(getBaseAddress(), untiledSurface.get(), &tp);
-
-	if (ret != SCE_OK) {
-		return false;
-	}
-
+	setBaseAddress(image);
 	initialized = true;
-	pixels = getBaseAddress();
-
+	pixels = image;
 	return true;
 }
 
@@ -366,11 +288,12 @@ bool texture::decode_gnf(const std::string& file)
 		return false;
 	}
 
+	// The descriptor only: the rest of this object (its strings, its memory) is ours.
 	fs.seek(sizeof(sce::Gnm::Texture) * index, 1);
-	fs.read(reinterpret_cast<char*>(this), sizeof(*this));
+	fs.read(reinterpret_cast<char*>(static_cast<sce::Gnm::Texture*>(this)), sizeof(sce::Gnm::Texture));
 	fs.seek(sizeof(sce::Gnm::Texture) * (header.m_count - (index + 1)), 1);
 
-	void* texture_buffer = allocator->allocate(getSizeAlign());
+	void* texture_buffer = allocate_owned(getSizeAlign());
 	if (!texture_buffer)
 	{
 		LOG_ERROR("Failed to allocate texture buffer\n");
@@ -449,30 +372,21 @@ bool texture::create(const std::string& path, bool should_use_cache)
 		return false;
 	}
 
-	// check if texture_cache_path exists.
-	if (!psutil::filesystem::exists(texture_cache_path))
+	this->should_use_cache = should_use_cache;
+
+	if (is_link(path))
 	{
-		// create texture_cache_path.
-		if (!psutil::filesystem::create_directory(texture_cache_path, true))
+		// Downloads go to the cache folder, which only links need.
+		if (!psutil::filesystem::exists(texture_cache_path) &&
+		    !psutil::filesystem::create_directory(texture_cache_path, true))
 		{
 			LOG_ERROR("Failed to create texture cache directory\n");
 			return false;
 		}
-	}
 
-	this->should_use_cache = should_use_cache;
+		const size_t last_slash = path.find_last_of('/');
+		std::string full_file_path = psutil::string::format("%s/%s", texture_cache_path, path.substr(last_slash + 1).c_str());
 
-	// check if the file is a link.
-	std::smatch match;
-	std::regex link_regex("^https?://\\S+$");
-
-	if (std::regex_search(path, match, link_regex))
-	{
-		std::string link_file = match[0].str();
-		size_t last_slash = link_file.find_last_of("/");
-
-		std::string full_file_path = psutil::string::format("%s/%s", texture_cache_path, link_file.substr(last_slash + 1, link_file.size() - last_slash).c_str());
-	
 		if (should_use_cache)
 		{
 			if (psutil::filesystem::exists(full_file_path))
@@ -519,7 +433,7 @@ bool texture::create(const std::string& path, bool should_use_cache)
 			{
 				LOG_ERROR("Failed to decode texture from link: %s\n", path.data());
 			}
-			 
+
 			file_path = full_file_path;
 			return result;
 		}
@@ -540,40 +454,56 @@ bool texture::create_from_data(const void* data, int width, int height, sce::Gnm
 {
 	sce::Gnm::TextureSpec spec;
 	spec.init();
-	spec.m_textureType = sce::Gnm::kTextureType2d;
-	spec.m_width = width;
-	spec.m_height = height;
-	spec.m_format = format;
+	spec.m_textureType  = sce::Gnm::kTextureType2d;
+	spec.m_width        = width;
+	spec.m_height       = height;
+	spec.m_depth        = 1;
+	spec.m_pitch        = 0;
+	spec.m_numMipLevels = 1;
+	spec.m_numSlices    = 1;
+	spec.m_format       = format;
+	spec.m_tileModeHint = tiled ? sce::Gnm::kTileModeThin_2dThin : sce::Gnm::kTileModeDisplay_LinearAligned;
+	spec.m_minGpuMode   = sce::Gnm::getGpuMode();
+	spec.m_numFragments = sce::Gnm::kNumFragments1;
 
 	this->format = format;
 
-	int32_t status = init(&spec);
-	if (status != 0)
+	if (init(&spec) != SCE_GNM_OK)
 		return false;
 
-	size_t size = width * height * 4;
-	void* texture_buffer = allocator->allocate(size);
+	// Sized and aligned as the GPU lays it out, not width*height*4.
+	void* texture_buffer = allocate_owned(getSizeAlign());
 	if (!texture_buffer)
 	{
 		LOG_ERROR("Failed to allocate texture buffer\n");
 		return false;
 	}
 
-	if(data)
-		memcpy(texture_buffer, data, size);
-
-	if (tiled) 
+	if (data)
 	{
-		sce::GpuAddress::TilingParameters tp;
-		status = tp.initFromTexture(this, 0, 0);
-		if (status != SCE_OK)
-			return false;
-
-		status = sce::GpuAddress::tileSurface(getBaseAddress(), texture_buffer, &tp);
-		if (status != SCE_OK)
-			return false;
+		if (tiled)
+		{
+			// From the caller's tightly packed rows into the tiled layout.
+			sce::GpuAddress::TilingParameters tp;
+			if (tp.initFromTexture(this, 0, 0) != SCE_OK ||
+			    sce::GpuAddress::tileSurface(texture_buffer, data, &tp) != SCE_OK)
+			{
+				release_owned();
+				return false;
+			}
+		}
+		else
+		{
+			// Row by row: the texture's pitch is padded.
+			const uint32_t bytes = format.getBitsPerElement() / 8;
+			const size_t   row   = (size_t)width * bytes;
+			const size_t   pitch = (size_t)getPitch() * bytes;
+			for (int y = 0; y < height; y++)
+				memcpy(static_cast<uint8_t*>(texture_buffer) + y * pitch, static_cast<const uint8_t*>(data) + y * row, row);
+		}
 	}
 
+	setBaseAddress(texture_buffer);
 	initialized = true;
 	this->pixels = texture_buffer;
 

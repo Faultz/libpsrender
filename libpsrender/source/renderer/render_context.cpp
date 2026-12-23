@@ -3,9 +3,10 @@
 // SDK stubs this file calls; linked only when this object is (see libpsutil.h).
 #pragma comment(lib, "libSceGnm.a")
 #pragma comment(lib, "libSceGnmx.a")
-#pragma comment(lib, "libSceGnmDriver_stub_weak.a")
 #pragma comment(lib, "libSceGpuAddress.a")
 #pragma comment(lib, "libSceVideoOut_stub_weak.a")
+
+#include "gnm/gnm_dispatch.h"
 
 #include "imgui_layer.h"
 #include "debug_overlay.h"
@@ -64,6 +65,29 @@ bool render_context::create(uint32_t flags, std::function<void(int)> user_callba
 	if (is_initialized())
 	{
 		return false;
+	}
+
+	// Bind the sceGnm* entry points to whichever driver this process has before anything below
+	// records a command (see gnm/gnm_dispatch.h). Only libSceGnmDriver_sys means GnmCompositor.
+	if (!gnm_dispatch::init())
+	{
+		LOG_ERROR("no Gnm driver loaded in this process\n");
+		return false;
+	}
+	compositor = gnm_dispatch::is_sys();
+	compositor_frames = 0;
+	overlay_submitting = false;
+	if (compositor)
+	{
+		LOG_INFO("running in GnmCompositor (%s): %u entry points use local ports, %u are unavailable\n",
+			gnm_dispatch::module_name(), gnm_dispatch::ported_count(), gnm_dispatch::missing_count());
+
+		// The compositor owns its video out port, and the struct-offset path would open it.
+		if (flags & LegacyVideoOut)
+		{
+			LOG_WARNING("LegacyVideoOut is not supported in the compositor; using PM4 discovery\n");
+			flags &= ~LegacyVideoOut;
+		}
 	}
 
 	// Publish this instance to the static hook thunks and the ImGui platform backend
@@ -170,6 +194,7 @@ bool render_context::create(uint32_t flags, std::function<void(int)> user_callba
 	create_render_targets();
 	create_contexts();
 	create_event_queue();
+	gpu_memory_self_test();
 
 	current_lw_context = context;
 	prev_frame_index = 0;
@@ -182,44 +207,22 @@ bool render_context::create(uint32_t flags, std::function<void(int)> user_callba
 
 	render_context::flags |= StateRunning;
 
-	const char* gnm_driver_libraries[] = {
-		"libSceGnmDriverForNeoMode.sprx",
-		"libSceGnmDriver.sprx",
-	};
-
-	bool is_gnm_driver_loaded = false;
-	bool is_sce_video_out_loaded = false;
-
-	auto gnm_driver_library = sceKernelIsNeoMode() ? gnm_driver_libraries[0] : gnm_driver_libraries[1];
-	auto driver_handle = sceKernelLoadStartModule(gnm_driver_library, 0, nullptr, 0, nullptr, nullptr);
-	if (driver_handle < 0)
-	{
-		LOG_ERROR("failed to load driver library: 0x%08X\n", driver_handle);
-	}
-	else
-	{
-		is_gnm_driver_loaded = true;
-	}
+	// The driver module was found (not loaded) by gnm_dispatch::init() above. Hooks go on its
+	// exports directly: in the compositor that is libSceGnmDriver_sys, and loading
+	// libSceGnmDriver.sprx by name there would start a second driver in a system process.
+	const char* gnm_driver_library = sceKernelIsNeoMode() ? "libSceGnmDriverForNeoMode.sprx" : "libSceGnmDriver.sprx";
 
 	auto sce_video_out_handle = sceKernelLoadStartModule("libSceVideoOut.sprx", 0, nullptr, 0, nullptr, nullptr);
 	if (sce_video_out_handle < 0)
 	{
 		LOG_ERROR("failed to load sce video out library: 0x%08X\n", sce_video_out_handle);
-	}
-	else
-	{
-		is_sce_video_out_loaded = true;
-	}
-
-	if (!is_gnm_driver_loaded || !is_sce_video_out_loaded)
-	{
 		return false;
 	}
 
 	// A game only ever calls one of these three flip paths in practice, so there's
-	// nothing to pick: both driver modules are already required to be loaded above (we
-	// bailed out otherwise), so hook all three unconditionally — whichever one the game
-	// actually uses is the one that fires, and the other two just sit dormant.
+	// nothing to pick: hook all three unconditionally — whichever one the game actually uses
+	// is the one that fires, and the other two just sit dormant. The compositor only calls
+	// sceVideoOutSubmitFlip, and _sys has no ...ForWorkload variants (those just stay unhooked).
 	LOG_INFO("hook detour addresses: SubmitAndFlip=%p ForWorkload=%p VideoOut=%p SubmitCB=%p SubmitCBWL=%p\n",
 		(void*)sceGnmSubmitAndFlipCommandBuffers_h,
 		(void*)sceGnmSubmitAndFlipCommandBuffersForWorkload_h,
@@ -227,13 +230,8 @@ bool render_context::create(uint32_t flags, std::function<void(int)> user_callba
 		(void*)sceGnmSubmitCommandBuffers_h,
 		(void*)sceGnmSubmitCommandBuffersForWorkload_h);
 
-	detour_manager.create("sceGnmSubmitAndFlipCommandBuffers", gnm_driver_library, "sceGnmSubmitAndFlipCommandBuffers", sceGnmSubmitAndFlipCommandBuffers_h);
-	sceGnmSubmitAndFlipCommandBuffer_d = *detour_manager.get("sceGnmSubmitAndFlipCommandBuffers");
-	sceGnmSubmitAndFlipCommandBuffer_d.enable();
-
-	detour_manager.create("sceGnmSubmitAndFlipCommandBuffersForWorkload", gnm_driver_library, "sceGnmSubmitAndFlipCommandBuffersForWorkload", sceGnmSubmitAndFlipCommandBuffersForWorkload_h);
-	sceGnmSubmitAndFlipCommandBufferForWorkload_d = *detour_manager.get("sceGnmSubmitAndFlipCommandBuffersForWorkload");
-	sceGnmSubmitAndFlipCommandBufferForWorkload_d.enable();
+	install_driver_hook("sceGnmSubmitAndFlipCommandBuffers", (void*)sceGnmSubmitAndFlipCommandBuffers_h, sceGnmSubmitAndFlipCommandBuffer_d);
+	install_driver_hook("sceGnmSubmitAndFlipCommandBuffersForWorkload", (void*)sceGnmSubmitAndFlipCommandBuffersForWorkload_h, sceGnmSubmitAndFlipCommandBufferForWorkload_d);
 
 	detour_manager.create("sceVideoOutSubmitFlip", "libSceVideoOut.sprx", "sceVideoOutSubmitFlip", sceVideoOutSubmitFlip_h, false);
 	sceVideoOutSubmitFlip_d = *detour_manager.get("sceVideoOutSubmitFlip");
@@ -242,20 +240,48 @@ bool render_context::create(uint32_t flags, std::function<void(int)> user_callba
 	// Plain-submit observers: only needed under UsePm4RenderTarget. Many games separate
 	// rendering from the flip — all their rendering DCBs go through sceGnmSubmitCommandBuffers
 	// and the flip DCB carries nothing but the present packet, so these are the only hooks
-	// that see the render target setup.
+	// that see the render target setup. In the compositor this is where its composite (and so
+	// the display buffer about to be flipped) is seen. sceGnmSysSubmitCommandBuffersWithPid is
+	// deliberately not observed: those are other processes' buffers.
 	if (flags & UsePm4RenderTarget)
 	{
-		detour_manager.create("sceGnmSubmitCommandBuffers", gnm_driver_library, "sceGnmSubmitCommandBuffers", sceGnmSubmitCommandBuffers_h);
-		sceGnmSubmitCommandBuffers_d = *detour_manager.get("sceGnmSubmitCommandBuffers");
-		sceGnmSubmitCommandBuffers_d.enable();
-
-		detour_manager.create("sceGnmSubmitCommandBuffersForWorkload", gnm_driver_library, "sceGnmSubmitCommandBuffersForWorkload", sceGnmSubmitCommandBuffersForWorkload_h);
-		sceGnmSubmitCommandBuffersForWorkload_d = *detour_manager.get("sceGnmSubmitCommandBuffersForWorkload");
-		sceGnmSubmitCommandBuffersForWorkload_d.enable();
+		install_driver_hook("sceGnmSubmitCommandBuffers", (void*)sceGnmSubmitCommandBuffers_h, sceGnmSubmitCommandBuffers_d);
+		install_driver_hook("sceGnmSubmitCommandBuffersForWorkload", (void*)sceGnmSubmitCommandBuffersForWorkload_h, sceGnmSubmitCommandBuffersForWorkload_d);
 	}
 
-	install_wireframe_hooks(gnm_driver_library);
+	// _sys exports none of the draw entry points (the compositor's own Gnm is linked in).
+	if (!compositor)
+		install_wireframe_hooks(gnm_driver_library);
+	else
+	{
+		install_driver_hook("sceGnmSysSubmitCommandBuffersWithPid", (void*)sceGnmSysSubmitCommandBuffersWithPid_h, sceGnmSysSubmitCommandBuffersWithPid_d);
+		install_driver_hook("sceGnmSysSubmitFlipHandleProxy", (void*)sceGnmSysSubmitFlipHandleProxy_h, sceGnmSysSubmitFlipHandleProxy_d);
+	}
 
+	return true;
+}
+
+bool render_context::install_driver_hook(const char* name, void* thunk, psutil::hook::detour& out)
+{
+	const uintptr_t target = gnm_dispatch::driver_export(name);
+	if (!target)
+	{
+		LOG_INFO("%s does not export %s; not hooked\n", gnm_dispatch::module_name(), name);
+		return false;
+	}
+
+	if (!detour_manager.create(name, target, thunk, false))
+	{
+		LOG_ERROR("failed to hook %s\n", name);
+		return false;
+	}
+
+	psutil::hook::detour* d = detour_manager.get(name);
+	if (!d)
+		return false;
+
+	out = *d;
+	out.enable();
 	return true;
 }
 void render_context::release()
@@ -288,6 +314,9 @@ void render_context::release()
 			LOG_WARNING("an overlay command buffer did not retire within 500 ms\n");
 	}
 	clear_submits();
+	//  compositor: our own display buffers off the screen and out of video out (needs the flip trampoline).
+	if (compositor)
+		release_own_buffers();
 	//  4. only now can the trampolines go.
 	release_hooks();
 	flip_owner.store(flip_path::none);
@@ -330,6 +359,7 @@ bool render_context::begin_frame(int flip_index)
 
 	dcb_frame_ready = false;
 	frame_begun = false;
+	insert_requested = false;
 
 	prev_frame_index = curr_frame_index;
 	curr_frame_index = flip_index;
@@ -350,6 +380,30 @@ bool render_context::begin_frame(int flip_index)
 	current_lw_context->initializeToDefaultContextState();
 
 	current_lw_context->pushMarker("Frame Start");
+
+	// Compositor own flips (see proxy_flip): a full-buffer copy ahead of the overlay. Blocking, so
+	// the draws below only start once it is in memory. CP DMA moves at most ~2 MB per packet.
+	// The source is the compositor's composite from this frame's earlier submit: wait for all earlier
+	// GPU work and get its writes out of the caches into memory first.
+	if (pre_copy.bytes || pre_flush)
+		current_lw_context->m_dcb.flushShaderCachesAndWait(sce::Gnm::kCacheActionWriteBackAndInvalidateL1andL2,
+			sce::Gnm::kExtendedCacheActionFlushAndInvalidateCbCache | sce::Gnm::kExtendedCacheActionFlushAndInvalidateDbCache,
+			sce::Gnm::kStallCommandBufferParserEnable);
+	pre_flush = false;
+
+	if (pre_copy.bytes)
+	{
+		constexpr size_t k_chunk = 1u << 20;
+		const uint64_t dst = reinterpret_cast<uint64_t>(pre_copy.dst);
+		const uint64_t src = reinterpret_cast<uint64_t>(pre_copy.src);
+		for (size_t done = 0; done < pre_copy.bytes; done += k_chunk)
+		{
+			const size_t n = pre_copy.bytes - done < k_chunk ? pre_copy.bytes - done : k_chunk;
+			current_lw_context->m_dcb.dmaData(sce::Gnm::kDmaDataDstMemory, dst + done, sce::Gnm::kDmaDataSrcMemory, src + done,
+				static_cast<uint32_t>(n), sce::Gnm::kDmaDataBlockingEnable);
+		}
+		pre_copy = {};
+	}
 
 	sce::Gnm::RenderTarget rt = *curr_frame_context->target;
 	rt.setCmaskFastClearEnable(false);
@@ -479,8 +533,48 @@ void render_context::end_frame()
 
 	if (flags & FunctionImGui)
 	{
+		// Compositor own flip, corrected copy: the compositor's frame first, opaque, under everything.
+		if (blit_pending)
+		{
+			blit_pending = false;
+			ImDrawList* bg = ImGui::GetBackgroundDrawList();
+			bg->AddCallback([](const ImDrawList*, const ImDrawCmd*) {
+				auto* self = static_cast<render_context*>(render_context_base::active());
+				if (!self || !self->get_current_context())
+					return;
+				sce::Gnm::BlendControl bc;
+				bc.init();
+				bc.setBlendEnable(false);
+				self->get_current_context()->setBlendControl(0, bc);
+			}, nullptr);
+			const ImVec2 size = ImGui::GetIO().DisplaySize;
+			bg->AddImage(ImTextureRef(reinterpret_cast<ImTextureID>(&blit_texture)), ImVec2(0, 0), size);
+			bg->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+		}
+
 		ImGui::Render();
 		ImGui_ImplGnm_RenderDrawData(ImGui::GetDrawData(), current_lw_context);
+
+		// An inserted frame gets the same UI: it is never interpolated, so it cannot smear or
+		// flicker. The slot's target is pointed at the inserted frame meanwhile, so draw
+		// callbacks that bind or sample "the backbuffer" (the glass panel) use it too.
+		if (insert_requested)
+		{
+			sce::Gnm::RenderTarget* const game_target = curr_frame_context->target;
+			curr_frame_context->target = &insert_target;
+
+			current_lw_context->setRenderTarget(0, &insert_target);
+			current_lw_context->setRenderTargetMask(0xF);
+			current_lw_context->setDepthRenderTarget(nullptr);
+			ImGui_ImplGnm_RenderDrawData(ImGui::GetDrawData(), current_lw_context);
+
+			current_lw_context->waitForGraphicsWrites(insert_target.getBaseAddress256ByteBlocks(), (insert_target.getSliceSizeInBytes() + 255) / 256,
+				sce::Gnm::kWaitTargetSlotCb0, sce::Gnm::kCacheActionWriteBackAndInvalidateL1andL2,
+				sce::Gnm::kExtendedCacheActionFlushAndInvalidateCbCache, sce::Gnm::kStallCommandBufferParserEnable);
+
+			curr_frame_context->target = game_target;
+			current_lw_context->setRenderTarget(0, game_target);
+		}
 	}
 
 	// Completion label: flushes the CB caches (the overlay pixels reach memory before anything that
@@ -498,7 +592,18 @@ void render_context::end_frame()
 		*curr_frame_context->context_label = label_active;
 		if (current_lw_context->submit() != SCE_OK)
 			*curr_frame_context->context_label = label_free;
+		else
+			own_submit_ok = true;
 	}
+}
+
+void render_context::request_inserted_flip(uint32_t display_index, const sce::Gnm::RenderTarget& target)
+{
+	if (!frame_begun)
+		return;
+	insert_requested = true;
+	insert_index     = display_index;
+	insert_target    = target;
 }
 
 void render_context::stall()
@@ -591,6 +696,54 @@ static sce::Gnmx::LightweightGfxContext* create_lw_context(psutil::memory::direc
 	auto device = new sce::Gnmx::LightweightGfxContext();
 	device->init(draw_command_buffer, k_command_buffer_size, resource_buffer, resource_buffer_size, nullptr);
 	return device;
+}
+
+void render_context::gpu_memory_self_test()
+{
+	const bool garlic_flex = garlic_memory_allocator && garlic_memory_allocator->flexible;
+	const bool onion_flex  = onion_memory_allocator && onion_memory_allocator->flexible;
+	const char* kinds = garlic_flex && onion_flex ? "both flexible" : garlic_flex ? "garlic flexible, onion direct"
+		: onion_flex ? "garlic direct, onion flexible" : "both direct";
+
+	auto* label = reinterpret_cast<volatile uint64_t*>(garlic_memory_allocator->allocate(sizeof(uint64_t), 8, "gpu self test"));
+	if (!context || !label)
+	{
+		LOG_ERROR("gpu self test (%s): no context or no memory for the label\n", kinds);
+		return;
+	}
+
+	constexpr uint64_t k_value = 0x0BADC0DE5EEDF00Dull;
+	*label = 0;
+
+	// The command buffer itself lives in the onion pool (create_lw_context), so the GPU fetching it
+	// tests onion; the EOP write tests garlic.
+	context->reset();
+	context->writeAtEndOfPipe(sce::Gnm::kEopFlushCbDbCaches, sce::Gnm::kEventWriteDestMemory, (void*)label, sce::Gnm::kEventWriteSource64BitsImmediate,
+		k_value, sce::Gnm::kCacheActionNone, sce::Gnm::kCachePolicyBypass);
+	const int submitted = context->submit();
+
+	const uint64_t start = sceKernelGetProcessTime();
+	while (submitted == SCE_OK && *label != k_value && sceKernelGetProcessTime() - start < 500000)
+		sceKernelUsleep(100);
+	const uint64_t took = sceKernelGetProcessTime() - start;
+	const uint64_t seen = *label;
+
+	context->reset();
+	garlic_memory_allocator->free((void*)label);
+
+	if (submitted != SCE_OK)
+		snprintf(self_test_line, sizeof(self_test_line), "%s: submit refused 0x%08X", kinds, submitted);
+	else if (seen == k_value)
+		snprintf(self_test_line, sizeof(self_test_line), "%s: PASSED, the GPU read our command buffer and wrote our memory in %llu us",
+			kinds, (unsigned long long)took);
+	else
+		snprintf(self_test_line, sizeof(self_test_line), "%s: FAILED, value 0x%016llX after %llu us (the GPU did not run it or could not write there)",
+			kinds, (unsigned long long)seen, (unsigned long long)took);
+
+	if (seen == k_value && submitted == SCE_OK)
+		LOG_INFO("gpu self test: %s\n", self_test_line);
+	else
+		LOG_ERROR("gpu self test: %s\n", self_test_line);
 }
 
 bool render_context::create_device()
@@ -976,6 +1129,8 @@ void render_context::disable_hooks()
 		&sceVideoOutSubmitFlip_d,
 		&sceGnmSubmitCommandBuffers_d,
 		&sceGnmSubmitCommandBuffersForWorkload_d,
+		&sceGnmSysSubmitCommandBuffersWithPid_d,
+		&sceGnmSysSubmitFlipHandleProxy_d,
 		&wireframe_detours.drawIndex,
 		&wireframe_detours.drawIndexAuto,
 		&wireframe_detours.drawIndexIndirect,
